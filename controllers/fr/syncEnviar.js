@@ -116,8 +116,11 @@
 //    servidor lo vuelve a revisar (app vieja o modificada). Tope = mismo calculo que la app, en
 //    utils/topeDescuento.js: el mayor entre DESCUENTO_CLIART del cliente (TIPO 'P', vigente en FEC_PED,
 //    cantidad en rango) y las promociones FR_PROMOCION del cliente o de su ruta; si ninguno aplica,
-//    CLIENTE_CIA.DESCUENTO. Cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA (unidades de almacen).
-//    Cada linea debe cumplir 0 <= POR_DSC_AP <= tope + 0.01 y MON_DSC = MON_TOT * POR_DSC_AP / 100
+//    CLIENTE_CIA.DESCUENTO. Cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA (unidades de almacen), SUMADA
+//    por articulo entre todas las lineas vendidas del pedido (la app parte una compra en 7 + 1 por los
+//    bonificados y las partes llevan el % del total). Las lineas 'B' no se revisan. No se recalcula ni
+//    recorta nada: solo se acepta o se rechaza.
+//    Cada linea vendida debe cumplir 0 <= POR_DSC_AP <= tope + 0.01 y MON_DSC = MON_TOT * POR_DSC_AP / 100
 //    (+-0.01). Si una no cumple se rechaza ESE documento (ok: false, error) y nada de el se guarda; los
 //    demas del envio siguen. Se revisa solo al insertar: un reenvio de un pedido ya guardado sigue
 //    respondiendo duplicado. Los topes se consultan una sola vez para todas las lineas del envio.
@@ -402,10 +405,28 @@ const topesDePedidos = async (pedidos) => {
   for (const p of pedidos) {
     const enc = (p && p.encabezado) || {};
     const lineas = Array.isArray(p && p.lineas) ? p.lineas : [];
+    // El tope depende de la cantidad (CANT_MIN/CANT_MAX de DESCUENTO_CLIART, CANTIDAD_MIN de la
+    // promocion) y se mide con el TOTAL vendido del articulo en el pedido, no por linea: la app parte
+    // una compra en varias lineas (7 + 1) para los bonificados y todas llevan el % calculado con 8.
+    // CNT_MAX y CNT_MIN se suman por separado (cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA es lineal).
+    const totalArticulo = new Map();
     for (const l of lineas) {
+      if (!l || esBonificada(l)) continue;
+      const k = texto(l.COD_ART);
+      const t = totalArticulo.get(k) || { CNT_MAX: 0, CNT_MIN: 0 };
+      t.CNT_MAX += Number(l.CNT_MAX) || 0;
+      t.CNT_MIN += Number(l.CNT_MIN) || 0;
+      totalArticulo.set(k, t);
+    }
+    for (const l of lineas) {
+      // Las bonificadas se agregan solo para mantener el orden por indice (errorDescuento las salta).
+      const total = l && !esBonificada(l) ? totalArticulo.get(texto(l.COD_ART)) : null;
       filas.push({
         COD_CIA: enc.COD_CIA, COD_ZON: enc.COD_ZON, COD_CLT: enc.COD_CLT, FEC_PED: enc.FEC_PED,
-        COD_ART: l && l.COD_ART, CNT_MAX: l && l.CNT_MAX, CNT_MIN: l && l.CNT_MIN, MON_PRC_MX: l && l.MON_PRC_MX,
+        COD_ART: l && l.COD_ART,
+        CNT_MAX: total ? total.CNT_MAX : l && l.CNT_MAX,
+        CNT_MIN: total ? total.CNT_MIN : l && l.CNT_MIN,
+        MON_PRC_MX: l && l.MON_PRC_MX,
       });
       dueno.push(p);
     }
