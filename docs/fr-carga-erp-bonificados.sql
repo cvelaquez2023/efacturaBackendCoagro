@@ -1,14 +1,19 @@
--- CargaAlERP: carga las lineas regaladas (ART_BON = '1') de los pedidos de la app.
+-- CargaAlERP: carga las lineas regaladas (ART_BON = 'B') de los pedidos de la app.
 -- Antes: el pedido con regalos se rechazaba ('no soportado todavia') y se quedaba con DOC_PRO = 'N'.
 -- Ahora la linea regalada entra a CINCOH.PEDIDO_LINEA como las bonificaciones de Softland:
 --   CANTIDAD_PEDIDA = 0, CANTIDAD_A_FACTURA = 0, CANTIDAD_BONIFICAD = CNT_MAX + CNT_MIN / FACTOR_EMPAQUE,
---   PRECIO_UNITARIO = precio de lista (erpadmin.ARTICULO_PRECIO del nivel del pedido; la app la manda en 0),
---   MONTO_DESCUENTO y PORC_DESCUENTO en 0, mismos impuestos. PEDIDO_LINEA_BONIF queda null (la app no dice
---   que linea vendida genero el regalo; Softland tambien tiene regalos sin esa liga).
--- Se rechaza el pedido si trae ART_BON distinto de 0/1 o si solo trae lineas regaladas.
+--   PRECIO_UNITARIO = MON_PRC_MX (la app manda el precio de lista); si viene en 0 (app vieja), el de
+--   erpadmin.ARTICULO_PRECIO del nivel del pedido. MONTO_DESCUENTO y PORC_DESCUENTO en 0, mismos impuestos
+--   (la app los manda en 0 en la regalada).
+--   PEDIDO_LINEA_BONIF = COD_ART_RFR (NUM_LN de la linea comprada que gana el regalo; Softland admite UN
+--   bonificado por linea comprada, por eso la app parte la compra). Null en pedidos de la app vieja.
+-- ART_BON: '0' vendida, 'B' regalada. El backend guarda 'B' aunque la app vieja mande '1'; '1' se sigue
+-- aceptando aqui por los pedidos que ya estaban guardados.
+-- Se rechaza el pedido si trae ART_BON distinto de 0/B/1 o si solo trae lineas regaladas.
 -- Lo demas del procedimiento queda IGUAL (copiado de la definicion actual, nov 2026).
 -- Totales del encabezado sin cambio: TOTAL_UNIDADES ya suma todas las lineas (Softland tambien cuenta
--- los regalos) y los montos vienen de la app, donde la regalada va en 0.
+-- los regalos) y los montos (MON_SIV, MON_CIV, MON_DSC, MON_IMP_VT) vienen de la app SIN los regalados
+-- (el MON_TOT de la regalada es informativo y no se suma).
 USE COAGRO2;
 GO
 ALTER PROCEDURE [erpadmin].[CargaAlERP]
@@ -78,11 +83,20 @@ WHERE ISNULL(cc.doc_pro, 'N') = 'N';
                         WHERE d.COD_CIA = @COD_CIA AND d.NUM_PED = @NUM_PED
                           AND NOT EXISTS (SELECT 1 FROM CINCOH.ARTICULO a WHERE a.ARTICULO = d.COD_ART)
                         FOR XML PATH(''));
-        -- Bonificadas: ART_BON '1' (regalada) se carga como bonificacion; vacio/null = vendida.
+        -- Bonificadas: ART_BON 'B' (o '1' viejo) se carga como bonificacion; vacio/null = vendida.
         ELSE IF EXISTS (SELECT 1 FROM ERPADMIN.alFAC_DET_PED
                         WHERE COD_CIA = @COD_CIA AND NUM_PED = @NUM_PED
-                          AND ISNULL(NULLIF(ART_BON, ''), '0') NOT IN ('0', '1'))
-            SET @MSG = 'Trae líneas con ART_BON distinto de 0 (vendida) o 1 (regalada)';
+                          AND ISNULL(NULLIF(ART_BON, ''), '0') NOT IN ('0', 'B', '1'))
+            SET @MSG = 'Trae líneas con ART_BON distinto de 0 (vendida) o B (regalada)';
+        -- La referencia de la regalada debe ser una linea vendida del mismo pedido.
+        ELSE IF EXISTS (SELECT 1 FROM ERPADMIN.alFAC_DET_PED d
+                        WHERE d.COD_CIA = @COD_CIA AND d.NUM_PED = @NUM_PED
+                          AND d.ART_BON IN ('B', '1') AND NULLIF(LTRIM(RTRIM(d.COD_ART_RFR)), '') IS NOT NULL
+                          AND NOT EXISTS (SELECT 1 FROM ERPADMIN.alFAC_DET_PED v
+                                          WHERE v.COD_CIA = d.COD_CIA AND v.NUM_PED = d.NUM_PED
+                                            AND ISNULL(NULLIF(v.ART_BON, ''), '0') = '0'
+                                            AND CAST(v.NUM_LN AS varchar(20)) = LTRIM(RTRIM(d.COD_ART_RFR))))
+            SET @MSG = 'Trae líneas regaladas con COD_ART_RFR que no es una línea vendida del pedido';
         ELSE IF NOT EXISTS (SELECT 1 FROM ERPADMIN.alFAC_DET_PED
                             WHERE COD_CIA = @COD_CIA AND NUM_PED = @NUM_PED
                               AND ISNULL(NULLIF(ART_BON, ''), '0') = '0')
@@ -162,12 +176,13 @@ WHERE ISNULL(cc.doc_pro, 'N') = 'N';
                     TIPO_IMPUESTO1, TIPO_TARIFA1, PORC_IMPUESTO1, ES_OTRO_CARGO, ES_CANASTA_BASICA,
                     LOTE, LOCALIZACION,
                     CENTRO_COSTO, CUENTA_CONTABLE,
+                    PEDIDO_LINEA_BONIF,
                     RowPointer)
                 SELECT
                     d.NUM_PED, d.NUM_LN, e.COD_BOD, d.COD_ART, 'N', e.FEC_DES, d.NUM_LN - 1,
                     -- Regalada (como la guarda Softland): precio de lista, cantidad en CANTIDAD_BONIFICAD,
                     -- pedida y a facturar en 0, sin descuento. Vendida: igual que antes.
-                    CASE WHEN b.BON = 1 THEN ISNULL(lp.PRECIO, 0) ELSE d.MON_PRC_MX END,
+                    CASE WHEN b.BON = 1 THEN COALESCE(NULLIF(d.MON_PRC_MX, 0), lp.PRECIO, 0) ELSE d.MON_PRC_MX END,
                     CASE WHEN b.BON = 1 THEN 0 ELSE q.CANTIDAD END,
                     CASE WHEN b.BON = 1 THEN 0 ELSE q.CANTIDAD END, 0,
                     0, CASE WHEN b.BON = 1 THEN q.CANTIDAD ELSE 0 END, 0,
@@ -176,17 +191,19 @@ WHERE ISNULL(cc.doc_pro, 'N') = 'N';
                     d.TIPO_IMPUESTO1, d.TIPO_TARIFA1, d.PORC_IMPUESTO1, d.ES_OTRO_CARGO, d.ES_CANASTA_BASICA,
                     lt.LOTE, lt.LOCALIZACION,
                     cc.CENTRO_COSTO, cc.CUENTA_CONTABLE,
+                    -- Linea vendida que gana el regalo (validada arriba: es un NUM_LN vendido del pedido)
+                    CASE WHEN b.BON = 1 THEN TRY_CAST(NULLIF(LTRIM(RTRIM(d.COD_ART_RFR)), '') AS smallint) END,
                     NEWID()
                 FROM ERPADMIN.alFAC_DET_PED d
                 JOIN ERPADMIN.alFAC_ENC_PED e ON e.COD_CIA = d.COD_CIA AND e.NUM_PED = d.NUM_PED
                 JOIN CINCOH.ARTICULO a ON a.ARTICULO = d.COD_ART
                 JOIN CINCOH.CLIENTE c ON c.CLIENTE = e.COD_CLT
                 CROSS APPLY (SELECT d.CNT_MAX + d.CNT_MIN / ISNULL(NULLIF(a.FACTOR_EMPAQUE, 0), 1) AS CANTIDAD) q
-                CROSS APPLY (SELECT CASE WHEN d.ART_BON = '1' THEN 1 ELSE 0 END AS BON) b
+                CROSS APPLY (SELECT CASE WHEN d.ART_BON IN ('B', '1') THEN 1 ELSE 0 END AS BON) b
                 -- Precio de lista de la regalada: mismo origen que la app (ARTICULO_PRECIO del nivel del pedido)
                 OUTER APPLY (SELECT TOP 1 ap.PRECIO
                              FROM ERPADMIN.ARTICULO_PRECIO ap
-                             WHERE b.BON = 1
+                             WHERE b.BON = 1 AND ISNULL(d.MON_PRC_MX, 0) = 0
                                AND ap.ARTICULO = d.COD_ART
                                AND ap.NIVEL_PRECIO = ISNULL(e.NIVEL_PRECIO, c.NIVEL_PRECIO)
                              ORDER BY ap.VERSION DESC, ap.VERSION_ARTICULO DESC) lp

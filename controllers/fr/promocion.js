@@ -110,21 +110,11 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
     if (p.TIPO !== "B") {
       if (bonificados.length) errores.push("Solo una promocion de bonificacion (tipo B) lleva articulos bonificados");
     } else {
-      if (!bonificados.length) errores.push("Una bonificacion requiere al menos un articulo bonificado");
-      const vistos = new Set();
+      // Cantidad, repetidos y "al menos uno": erroresBonificacion. Aqui solo que exista en el ERP.
       for (const [i, b] of bonificados.entries()) {
-        const pre = `Bonificado ${i + 1}: `;
-        if (vacio(b.ARTICULO)) {
-          errores.push(`${pre}articulo es obligatorio`);
-          continue;
+        if (!vacio(b.ARTICULO) && !(await existeArticulo(b.ARTICULO))) {
+          errores.push(`Bonificado ${i + 1}: el articulo ${b.ARTICULO} no existe en el ERP`);
         }
-        const clave = String(b.ARTICULO).toUpperCase();
-        if (vistos.has(clave)) errores.push(`${pre}el articulo ${b.ARTICULO} esta repetido`);
-        vistos.add(clave);
-        if (!Number.isInteger(b.CANTIDAD) || b.CANTIDAD < 1) {
-          errores.push(`${pre}la cantidad debe ser un entero mayor que 0`);
-        }
-        if (!(await existeArticulo(b.ARTICULO))) errores.push(`${pre}el articulo ${b.ARTICULO} no existe en el ERP`);
       }
     }
   }
@@ -143,9 +133,6 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
       }
       if (p.TIPO === "D" && vacio(prod.DESCUENTO)) errores.push(`${pre}una promocion de descuento requiere descuento`);
       if (p.TIPO === "P" && vacio(prod.PRECIO_ESPECIAL)) errores.push(`${pre}una promocion de precio especial requiere precioEspecial`);
-      if (p.TIPO === "B" && vacio(prod.CANTIDAD_MIN)) {
-        errores.push(`${pre}una bonificacion requiere cantidadMin (por cada cuantas unidades se regala)`);
-      }
       const e = await validarAlcanceValor(prod.ALCANCE, prod.VALOR, pre);
       if (e) errores.push(e);
     }
@@ -165,6 +152,119 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
     // (ver docs/pendientes-fr-promociones.sql).
   }
   return errores;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Bonificacion (TIPO B) y Softland: Softland acepta UN articulo bonificado por linea comprada, asi que
+// la app parte la linea comprada en tantas lineas como articulos regalados distintos haya (minimo una
+// unidad entera por linea; ej. 8 compradas y 2 regalos -> 7 + 1). Si CANTIDAD_MIN es menor que el
+// numero de regalos distintos no se puede partir y el pedido llega con dos bonificados en una linea
+// (hay que corregirlo en facturacion). Por eso, en toda promocion B (POST y PUT, tambien si solo
+// cambian los bonificados o un CANTIDAD_MIN), se revisa sobre la promocion COMPLETA que queda:
+//   - al menos un bonificado, cada uno con articulo, CANTIDAD entera > 0 y sin repetir el articulo
+//     (sin espacios, sin distinguir mayusculas);
+//   - cada producto con CANTIDAD_MIN entera > 0 y >= numero de articulos regalados distintos.
+// Ademas, advertenciasCruce (no bloquea) avisa si otra promocion B activa, con fechas que se cruzan y
+// un producto con el mismo ALCANCE + VALOR, junta mas regalos distintos que el menor CANTIDAD_MIN (la
+// app suma los regalos de todas las promociones B que aplican a la misma linea).
+const claveArticulo = (v) => String(v ?? "").trim().toUpperCase();
+const ALCANCES = { A: "el artículo", L: "la línea", T: "los artículos con" };
+const nombreProducto = (prod) => {
+  const valor = String(prod.VALOR ?? "").trim();
+  return prod.ALCANCE === "T" ? `${ALCANCES.T} "${valor}"` : `${ALCANCES[prod.ALCANCE] || "el producto"} ${valor}`;
+};
+// "de" + nombre, con la contraccion: "del artículo 22009", "de la línea 0020".
+const deProducto = (prod) => {
+  const nombre = nombreProducto(prod);
+  return nombre.startsWith("el ") ? `del ${nombre.slice(3)}` : `de ${nombre}`;
+};
+const regalosDistintos = (bonificados) =>
+  new Set((bonificados || []).map((b) => claveArticulo(b.ARTICULO)).filter(Boolean));
+
+const erroresBonificacion = (productos, bonificados) => {
+  const errores = [];
+  const lista = bonificados || [];
+  if (!lista.length) errores.push("Una promoción de bonificación debe regalar al menos un artículo.");
+  const vistos = new Set();
+  for (const [i, b] of lista.entries()) {
+    const clave = claveArticulo(b.ARTICULO);
+    if (!clave) {
+      errores.push(`Bonificado ${i + 1}: el artículo es obligatorio.`);
+      continue;
+    }
+    if (vistos.has(clave)) errores.push(`El artículo ${clave} está repetido en los bonificados.`);
+    vistos.add(clave);
+    const cantidad = Number(b.CANTIDAD);
+    if (vacio(b.CANTIDAD) || !Number.isInteger(cantidad) || cantidad < 1) {
+      errores.push(`Bonificado ${i + 1} (${clave}): la cantidad debe ser un número entero mayor que 0.`);
+    }
+  }
+
+  const n = vistos.size;
+  for (const prod of productos || []) {
+    const nombre = nombreProducto(prod);
+    const de = deProducto(prod);
+    if (vacio(prod.CANTIDAD_MIN)) {
+      errores.push(`La cantidad mínima ${de} es obligatoria en una promoción de bonificación.`);
+      continue;
+    }
+    const min = Number(prod.CANTIDAD_MIN);
+    if (!Number.isFinite(min) || !Number.isInteger(min)) {
+      errores.push(`La cantidad mínima debe ser un número entero (${nombre}: ${prod.CANTIDAD_MIN}).`);
+      continue;
+    }
+    if (min <= 0) {
+      errores.push(`La cantidad mínima ${de} debe ser mayor que 0.`);
+      continue;
+    }
+    if (n > 0 && min < n) {
+      errores.push(
+        `La cantidad mínima ${de} (${min}) debe ser al menos ${n}, porque la promoción regala ` +
+          `${n} artículos distintos y Softland necesita una línea por cada uno.`
+      );
+    }
+  }
+  return errores;
+};
+
+// Otras promociones B activas que se cruzan en fechas y en un producto (mismo ALCANCE + VALOR) y que,
+// juntas con esta, regalan mas articulos distintos que el menor CANTIDAD_MIN de ese producto.
+const advertenciasCruce = async (id, p, productos, bonificados) => {
+  if (p.TIPO !== "B" || p.ACTIVA === "N" || !(productos || []).length) return [];
+  const otras = await frPromocionModel.findAll({
+    where: {
+      TIPO: "B",
+      ACTIVA: "S",
+      ...(id ? { ID: { [Op.ne]: id } } : {}),
+      FECHA_INICIO: { [Op.lte]: p.FECHA_FIN },
+      FECHA_FIN: { [Op.gte]: p.FECHA_INICIO },
+    },
+    raw: true,
+  });
+  if (!otras.length) return [];
+  const conDet = await conDetalle(otras);
+  const mios = regalosDistintos(bonificados);
+  const avisos = [];
+  for (const otra of conDet) {
+    const juntos = new Set([...mios, ...regalosDistintos(otra.bonificados)]).size;
+    for (const prod of productos) {
+      const iguales = otra.productos.filter(
+        (x) => x.ALCANCE === prod.ALCANCE && claveArticulo(x.VALOR) === claveArticulo(prod.VALOR)
+      );
+      if (!iguales.length) continue;
+      const minimos = [prod, ...iguales].map((x) => Number(x.CANTIDAD_MIN)).filter((m) => m > 0);
+      if (!minimos.length) continue;
+      const m = Math.min(...minimos);
+      if (juntos > m) {
+        avisos.push(
+          `Esta promoción se cruza con "${otra.TITULO}" en ${nombreProducto(prod)}: juntas regalan ${juntos} ` +
+            `artículos y la cantidad mínima es ${m}. Los pedidos con exactamente esa cantidad llegarán con ` +
+            `más de un bonificado en una línea y deberán revisarse en facturación.`
+        );
+      }
+    }
+  }
+  return avisos;
 };
 
 // Carga productos y destinos de una lista de promociones.
@@ -243,7 +343,8 @@ const getPromocion = async (req, res) => {
  *   destinos: ["R001", ...],
  *   bonificados: [{ articulo, cantidad }] }   // solo tipo B: uno o varios regalos
  * Bonificacion proporcional: por cada cantidadMin unidades de un producto se regala `cantidad`
- * de cada articulo de `bonificados`. articuloBonificado/cantidadBonificada (forma vieja) se
+ * de cada articulo de `bonificados`. cantidadMin entero >= numero de regalos distintos (Softland,
+ * ver erroresBonificacion). Respuesta con warnings: [...] (cruces con otras promociones B, no bloquea). articuloBonificado/cantidadBonificada (forma vieja) se
  * aceptan como un solo regalo.
  */
 const postPromocion = async (req, res) => {
@@ -257,9 +358,12 @@ const postPromocion = async (req, res) => {
     const bonificados = leerBonificados(req.body) || [];
 
     const errores = await validarPromocion(enc, productos, destinos, bonificados);
+    if (enc.TIPO === "B") errores.push(...erroresBonificacion(productos, bonificados));
     if (errores.length) {
       return res.send({ result: {}, success: false, errors: errores });
     }
+    const advertencias =
+      enc.TIPO === "B" ? await advertenciasCruce(null, { ...enc, ACTIVA: enc.ACTIVA || "S" }, productos, bonificados) : [];
 
     const id = await sequelize.transaction(async (transaction) => {
       // FECHA_CREACION la pone la BD (default getdate()).
@@ -280,7 +384,7 @@ const postPromocion = async (req, res) => {
     });
 
     const [completa] = await conDetalle([await frPromocionModel.findByPk(id, { raw: true })]);
-    res.send({ result: completa, success: true });
+    res.send({ result: completa, success: true, warnings: advertencias });
   } catch (error) {
     console.log(error);
     res.send({ result: {}, success: false, errors: parseErrores(error, "Error al crear la promocion") });
@@ -335,9 +439,16 @@ const putPromocion = async (req, res) => {
     const bonificadosAValidar = bonificados || (cambiaTipo ? actualDetalle.bonificados : null);
 
     const errores = await validarPromocion(final, productosAValidar, destinos, bonificadosAValidar);
+    // Tipo B: las reglas de Softland se revisan sobre como QUEDA la promocion (lo que viene o lo que
+    // ya tiene), para que agregar un regalo o bajar un CANTIDAD_MIN tambien se rechace.
+    const productosFinales = productos || actualDetalle.productos;
+    const bonificadosFinales = bonificados || actualDetalle.bonificados;
+    if (final.TIPO === "B") errores.push(...erroresBonificacion(productosFinales, bonificadosFinales));
     if (errores.length) {
       return res.send({ result: {}, success: false, errors: errores });
     }
+    const advertencias =
+      final.TIPO === "B" ? await advertenciasCruce(Number(id), final, productosFinales, bonificadosFinales) : [];
 
     await sequelize.transaction(async (transaction) => {
       // omitNull:false para poder limpiar DESCRIPCION o los campos de bonificacion.
@@ -366,7 +477,7 @@ const putPromocion = async (req, res) => {
     });
 
     const [completa] = await conDetalle([await frPromocionModel.findByPk(id, { raw: true })]);
-    res.send({ result: completa, success: true });
+    res.send({ result: completa, success: true, warnings: advertencias });
   } catch (error) {
     console.log(error);
     res.send({ result: {}, success: false, errors: parseErrores(error, "Error al actualizar la promocion") });
@@ -389,6 +500,8 @@ const deletePromocion = async (req, res) => {
 };
 
 module.exports = {
+  erroresBonificacion,
+  advertenciasCruce,
   getPromociones,
   getPromocion,
   postPromocion,

@@ -1048,6 +1048,8 @@ const getSyncClientesCia = async (req, res) => {
 // Notas:
 //  - Fechas (HOR_INI, HOR_FIN, FEC_PED, FEC_DES) como texto 'YYYY-MM-DD HH:MM:SS'.
 //  - Textos sin los espacios al final de las columnas char.
+//  - Lineas bonificadas: ART_BON 'B' y COD_ART_RFR = NUM_LN (texto) de la linea comprada que la gana
+//    (null en las vendidas). Pedidos viejos pueden traer ART_BON '1' sin COD_ART_RFR.
 const getSyncCotizaciones = async (req, res) => {
   try {
     const columnasEnc = [...COLUMNAS_ENC, "TIP_DOC"].map((c) =>

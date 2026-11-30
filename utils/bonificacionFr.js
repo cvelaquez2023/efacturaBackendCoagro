@@ -1,31 +1,54 @@
 //
 // Bonificacion permitida en los pedidos que sube la app (POST /fr/sync/enviar), para revisar las
-// lineas regaladas (ART_BON = '1'): el vendedor no puede regalar mas de lo que dan las promociones.
+// lineas regaladas (ART_BON = 'B'): el vendedor no puede regalar mas de lo que dan las promociones.
 //
 // Regla: la MISMA de la web y de la app (utils/precioFr.js -> calcularPrecio, promociones TIPO 'B'):
 //   - Promociones ACTIVA 'S', vigentes en FEC_PED, dirigidas al pedido: DESTINO T, R (ruta del pedido
 //     = COD_ZON), C (COD_CLT) o K (CLIENTE_CIA.COD_TIP_CL del cliente).
-//   - Por cada articulo VENDIDO (lineas con ART_BON distinto de '1'; si el articulo va en varias
-//     lineas se suman): veces = floor(cantidad / CANTIDAD_MIN) del producto de la promocion que lo
+//   - Por cada articulo VENDIDO (lineas con ART_BON distinto de 'B'; si el articulo va en varias
+//     lineas se suman, tambien las partes de una linea que la app partio): veces = floor(cantidad / CANTIDAD_MIN) del producto de la promocion que lo
 //     incluye (ALCANCE A codigo, L CLASIFICACION3, T texto en DES_ART), y se permite
 //     CANTIDAD * veces de cada articulo de FR_PROMOCION_BONIFICADO. Los productos no se suman entre si.
 //   - Lo permitido de varias promociones se suma por articulo regalado.
 //   cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA (si FACTOR_VENTA > 1; si no, solo CNT_MAX), igual que
 //   utils/topeDescuento.js.
+//   - Lo regalado tambien se suma por articulo en todo el pedido: NO se valida por linea partida
+//     (7 + 1 Bravecto en dos lineas cuentan como 8 para la CANTIDAD_MIN).
 // Regalar MENOS de lo permitido esta bien; mas, no.
 //
-// Solo se consulta la BD para los pedidos que traen alguna linea con ART_BON = '1' (la app vieja
-// nunca las manda), en lote para todo el envio.
+// ART_BON: '0' vendida, 'B' bonificada (Softland). Las versiones viejas de la app mandaban '1': se
+// cambia a 'B' al recibir (normalizarArtBon) y se guarda 'B'.
+//
+// Solo se consulta la BD para los pedidos que traen alguna linea bonificada, en lote para todo el envio.
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../config/mssql");
 const { calcularPrecio } = require("./precioFr");
 
+const lineasDe = (p) => (Array.isArray(p && p.lineas) ? p.lineas : []);
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const norm = (v) => txt(v).toUpperCase();
 const unicos = (lista) => [...new Set(lista.filter(Boolean))];
-const esBonificada = (l) => txt(l && l.ART_BON) === "1";
-const lineasDe = (p) => (Array.isArray(p && p.lineas) ? p.lineas : []);
+const ART_BON_BONIFICADA = "B";
+const ART_BON_LEGADO = "1"; // versiones viejas de la app
+const esBonificada = (l) => [ART_BON_BONIFICADA, ART_BON_LEGADO].includes(norm(l && l.ART_BON));
+// Lineas que llegaron con el '1' de la app vieja (sin COD_ART_RFR y con montos en 0).
+const lineasLegado = new WeakSet();
+
+// Deja las lineas de los pedidos como se guardan: ART_BON '1' -> 'B' (y 'b' -> 'B'), COD_ART_RFR como
+// texto sin espacios o null. Modifica los objetos recibidos; se llama antes de validar y de insertar.
+const normalizarArtBon = (pedidos) => {
+  for (const p of pedidos || []) {
+    for (const l of lineasDe(p)) {
+      if (!l || typeof l !== "object") continue;
+      const bon = norm(l.ART_BON);
+      if (bon === ART_BON_LEGADO) lineasLegado.add(l);
+      if (bon === ART_BON_LEGADO || bon === ART_BON_BONIFICADA) l.ART_BON = ART_BON_BONIFICADA;
+      const rfr = txt(l.COD_ART_RFR);
+      l.COD_ART_RFR = rfr || null;
+    }
+  }
+};
 
 // SQL Server limita los parametros por consulta (~2100): las listas largas se consultan por lotes.
 const porLotes = async (lista, consulta, tamano = 500) => {
@@ -46,7 +69,7 @@ const pedidoConBonificacion = (p) => lineasDe(p).some(esBonificada);
 /**
  * @param {Array<{ encabezado, lineas }>} pedidos  los del envio
  * @returns {Promise<Map<object, Map<string, number>>>} pedido -> (COD_ART regalado en mayusculas ->
- *          cantidad permitida). Solo trae los pedidos con alguna linea ART_BON = '1'.
+ *          cantidad permitida). Solo trae los pedidos con alguna linea bonificada.
  */
 const calcularBonificacionesPermitidas = async (pedidos) => {
   const resultado = new Map();
@@ -163,22 +186,73 @@ const errorBonificacion = (calculo, NUM_PED) => {
   return null;
 };
 
-// Forma de las lineas (sin BD), acordada con la app (nov 2026):
-//   - ART_BON '0' (vendida) o '1' (regalada); vacio = vendida.
-//   - La regalada va sin montos: MON_PRC_MX, MON_PRC_MN, MON_TOT, MON_DSC y POR_DSC_AP en 0 (lleva los
-//     porcentajes de impuesto del articulo). Una linea por articulo regalado (si vinieran varias, se suman).
-const MONTOS_EN_CERO = ["MON_PRC_MX", "MON_PRC_MN", "MON_TOT", "MON_DSC", "POR_DSC_AP"];
+// Forma de las lineas (sin BD), acordada con la app (nov 2026; regla de Softland: una linea comprada
+// lleva UN solo articulo bonificado):
+//   - ART_BON '0' (vendida) o 'B' (regalada); vacio = vendida. ('1' de la app vieja ya llega como 'B'.)
+//   - La regalada lleva COD_ART_RFR = NUM_LN (texto) de la linea comprada que la gana, que debe existir
+//     en el mismo pedido y ser vendida. Si una compra gana varios regalos la app la PARTE (cada regalo
+//     extra toma 1 unidad), asi que cada bonificado apunta a su propia parte.
+//   - Una linea comprada con mas de un bonificado se deja pasar con advertencia en el log (la app lo
+//     permite cuando no alcanzan las unidades para partir).
+//   - Las vendidas llevan COD_ART_RFR null.
+//   - Montos de la regalada: MON_PRC_MX (precio de lista), MON_PRC_MN y MON_TOT van con valor y NO se
+//     tocan; MON_DSC, POR_DSC_AP, PORC_IMPUESTO1/2, PORCENTAJE_IMP1/2 y MONTO_EXONERACION en 0.
+//   - App vieja ('1', sin COD_ART_RFR): se acepta sin referencia, con todos los montos en 0 como antes.
+const CERO_BONIFICADA = [
+  "MON_DSC", "POR_DSC_AP", "PORC_IMPUESTO1", "PORC_IMPUESTO2", "PORCENTAJE_IMP1", "PORCENTAJE_IMP2",
+  "MONTO_EXONERACION",
+];
+const CERO_LEGADO = ["MON_PRC_MX", "MON_PRC_MN", "MON_TOT", "MON_DSC", "POR_DSC_AP"];
 const errorLineasBonificadas = (p, NUM_PED) => {
-  for (const [i, l] of lineasDe(p).entries()) {
-    if (!l) continue;
-    const bon = txt(l.ART_BON);
+  const lineas = lineasDe(p).filter(Boolean);
+  const vendidas = new Map(); // NUM_LN -> linea vendida
+  for (const l of lineas) if (!esBonificada(l)) vendidas.set(txt(l.NUM_LN), l);
+  const regalosDe = new Map(); // NUM_LN vendida -> [COD_ART regalados]
+
+  for (const [i, l] of lineas.entries()) {
+    const bon = norm(l.ART_BON);
     const ref = `Pedido ${NUM_PED}, linea ${txt(l.NUM_LN) || i + 1} (${txt(l.COD_ART)})`;
-    if (!["", "0", "1"].includes(bon)) return `${ref}: ART_BON debe ser 0 (vendida) o 1 (regalada)`;
-    if (bon !== "1") continue;
-    const conMonto = MONTOS_EN_CERO.filter((c) => Math.abs(Number(l[c]) || 0) > TOLERANCIA);
-    if (conMonto.length) return `${ref}: la linea regalada debe ir con ${conMonto.join(", ")} en 0`;
+    if (!["", "0", ART_BON_BONIFICADA].includes(bon)) {
+      return `${ref}: ART_BON debe ser 0 (vendida) o B (bonificada)`;
+    }
+    const rfr = txt(l.COD_ART_RFR);
+    if (bon !== ART_BON_BONIFICADA) {
+      if (rfr) return `${ref}: una linea vendida no lleva COD_ART_RFR (trae '${rfr}')`;
+      continue;
+    }
+
+    const legado = lineasLegado.has(l) && !rfr;
+    const enCero = legado ? CERO_LEGADO : CERO_BONIFICADA;
+    const conMonto = enCero.filter((c) => Math.abs(Number(l[c]) || 0) > TOLERANCIA);
+    if (conMonto.length) return `${ref}: la linea bonificada debe ir con ${conMonto.join(", ")} en 0`;
+    if (legado) continue;
+
+    if (!rfr) return `${ref}: la linea bonificada debe traer COD_ART_RFR (NUM_LN de la linea comprada)`;
+    if (!vendidas.has(rfr)) {
+      return lineas.some((x) => txt(x.NUM_LN) === rfr)
+        ? `${ref}: COD_ART_RFR '${rfr}' apunta a otra linea bonificada; debe ser una linea comprada`
+        : `${ref}: COD_ART_RFR '${rfr}' no es un NUM_LN del pedido`;
+    }
+    if (!regalosDe.has(rfr)) regalosDe.set(rfr, []);
+    regalosDe.get(rfr).push(txt(l.COD_ART));
+  }
+
+  for (const [numLn, regalos] of regalosDe) {
+    if (regalos.length > 1) {
+      console.warn(
+        `[sync/enviar] Pedido ${NUM_PED}: la linea ${numLn} (${txt(vendidas.get(numLn).COD_ART)}) lleva ` +
+          `${regalos.length} bonificados (${regalos.join(", ")}); Softland admite uno por linea`
+      );
+    }
   }
   return null;
 };
 
-module.exports = { calcularBonificacionesPermitidas, errorBonificacion, errorLineasBonificadas, pedidoConBonificacion };
+module.exports = {
+  calcularBonificacionesPermitidas,
+  errorBonificacion,
+  errorLineasBonificadas,
+  esBonificada,
+  normalizarArtBon,
+  pedidoConBonificacion,
+};
