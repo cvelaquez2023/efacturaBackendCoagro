@@ -125,6 +125,8 @@ const buscarDocumento = async (cia, pedido, rutas) => {
   return { encabezado, lineas, lotesPorArticulo };
 };
 
+const ART_BON_BONIFICADA = ["B", "1", "S"];
+
 const armarPdf = async ({ encabezado: e, lineas, lotesPorArticulo }, empresaId) => {
   const [empresa] = await Sqlempresa(empresaId);
   const emp = empresa || {};
@@ -169,17 +171,23 @@ const armarPdf = async ({ encabezado: e, lineas, lotesPorArticulo }, empresaId) 
       moneda: MONEDAS[moneda] || moneda || MONEDAS.D,
       direccionEntrega: texto(e.DETA_EMB) || texto(e.DIR_ENT),
       observaciones: texto(e.OBS_PED),
-      lineas: lineas.map((l, i) => ({
-        numero: texto(l.NUM_LN) || i + 1,
-        codigo: texto(l.COD_ART),
-        descripcion: texto(l.DES_ART) || texto(l.COD_ART),
-        bonificacion: ["S", "1"].includes(texto(l.ART_BON).toUpperCase()),
-        lotes: lotesPorArticulo.get(texto(l.COD_ART)) || [],
-        cantidad: cantidad(l.CNT_MAX),
-        precio: dinero(l.MON_PRC_MX),
-        descuento: dinero(l.MON_DSC),
-        total: dinero(l.MON_TOT),
-      })),
+      // Bonificada (ART_BON 'B'; '1'/'S' de datos viejos): precio, descuento y total en 0. MON_PRC_MX y
+      // MON_TOT guardan el precio de lista para el ERP, pero el cliente no lo paga. Los totales salen
+      // del encabezado, que ya viene sin los bonificados.
+      lineas: lineas.map((l, i) => {
+        const bonificacion = ART_BON_BONIFICADA.includes(texto(l.ART_BON).toUpperCase());
+        return {
+          numero: texto(l.NUM_LN) || i + 1,
+          codigo: texto(l.COD_ART),
+          descripcion: texto(l.DES_ART) || texto(l.COD_ART),
+          bonificacion,
+          lotes: lotesPorArticulo.get(texto(l.COD_ART)) || [],
+          cantidad: cantidad(l.CNT_MAX),
+          precio: dinero(bonificacion ? 0 : l.MON_PRC_MX),
+          descuento: dinero(bonificacion ? 0 : l.MON_DSC),
+          total: dinero(bonificacion ? 0 : l.MON_TOT),
+        };
+      }),
       totales: {
         subtotal: dinero(e.MON_SIV),
         descuento: dinero(e.MON_DSC),

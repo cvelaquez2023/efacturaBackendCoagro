@@ -120,6 +120,26 @@ const getPedidos = async (req, res) => {
   }
 };
 
+// Linea bonificada (ART_BON 'B'; '1'/'S' en datos viejos): se muestra con precio, descuento y total
+// en 0 y BONIFICADA: true. MON_PRC_MX y MON_TOT guardan el precio de lista (lo usa la carga al ERP):
+// van aparte en PRECIO_LISTA_BON / MON_TOT_BON. Los totales del encabezado ya vienen sin bonificados.
+const ART_BON_BONIFICADA = ["B", "1", "S"];
+const lineaParaMostrar = (l) => {
+  const bonificada = ART_BON_BONIFICADA.includes(String(l.ART_BON ?? "").trim().toUpperCase());
+  if (!bonificada) return { ...l, BONIFICADA: false };
+  return {
+    ...l,
+    BONIFICADA: true,
+    PRECIO_LISTA_BON: l.MON_PRC_MX,
+    MON_TOT_BON: l.MON_TOT,
+    MON_PRC_MX: 0,
+    MON_PRC_MN: 0,
+    MON_DSC: 0,
+    POR_DSC_AP: 0,
+    MON_TOT: 0,
+  };
+};
+
 // GET /fr/pedido/:cia/:pedido
 // Detalle: el encabezado del pedido y sus lineas con la descripcion del articulo.
 const getPedido = async (req, res) => {
@@ -153,7 +173,7 @@ const getPedido = async (req, res) => {
       return res.send({ result: {}, success: false, errors: ["El pedido no existe"] });
     }
 
-    res.send({ result: { encabezado, lineas }, success: true });
+    res.send({ result: { encabezado, lineas: lineas.map(lineaParaMostrar) }, success: true });
   } catch (error) {
     console.log(error);
     res.send({

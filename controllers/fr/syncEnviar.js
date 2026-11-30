@@ -77,12 +77,16 @@
 //    guarda 'F' (pedido). COD_CIA, NUM_PED y TIP_DOC de las
 //    lineas salen del encabezado. SUBTIPO_DESCRIPCION no existe en alFAC_ENC_PED: se ignora.
 //  - alFAC_DET_PED no tiene COD_ZON: un NUM_PED no puede repetirse entre rutas de la misma compania.
-//  - Bonificacion (lineas con ART_BON '1', siempre activa): lo regalado por articulo no puede pasar de
+//  - Bonificacion (lineas con ART_BON 'B', siempre activa): lo regalado por articulo no puede pasar de
 //    lo que dan las promociones TIPO 'B' vigentes para el pedido (proporcional, por producto, misma
-//    regla que utils/precioFr.js; ver utils/bonificacionFr.js). Regalar menos esta bien. Si un articulo
+//    regla que utils/precioFr.js; ver utils/bonificacionFr.js). Compradas y regaladas se suman por
+//    articulo en todo el pedido (no por linea partida). Regalar menos esta bien. Si un articulo
 //    se regala de mas se rechaza ESE documento (ok: false, error). Solo al insertar, como el descuento.
-//    La linea regalada va sin montos (MON_PRC_MX, MON_PRC_MN, MON_TOT, MON_DSC, POR_DSC_AP en 0) y
-//    ART_BON solo admite 0/1 (errorLineasBonificadas).
+//    ART_BON admite 0/B; el '1' de la app vieja se guarda 'B' (normalizarArtBon). Cada regalada trae
+//    COD_ART_RFR = NUM_LN de la linea comprada que la gana; trae MON_PRC_MX (precio de lista), MON_PRC_MN
+//    y MON_TOT con valor, que se guardan tal cual, y MON_DSC / POR_DSC_AP / impuestos en 0
+//    (errorLineasBonificadas). Los totales del encabezado vienen de la app SIN los bonificados y no se
+//    recalculan; NUM_ITM cuenta todas las lineas.
 //  - Aprobacion: solo el vendedor aprueba, desde la app (las cotizaciones no vencen). Cada una va en
 //    su propia transaccion: si el encabezado (COD_CIA + NUM_PED + COD_ZON) tiene TIP_DOC 'C', pasa a
 //    'F' junto con todas sus lineas y FEC_PED (y FEC_DES si viene) toma lo que manda la app. Si ya es
@@ -124,7 +128,14 @@
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const { calcularTopesDescuento } = require("../../utils/topeDescuento");
-const { calcularBonificacionesPermitidas, errorBonificacion, errorLineasBonificadas, pedidoConBonificacion } = require("../../utils/bonificacionFr");
+const {
+  calcularBonificacionesPermitidas,
+  errorBonificacion,
+  errorLineasBonificadas,
+  esBonificada,
+  normalizarArtBon,
+  pedidoConBonificacion,
+} = require("../../utils/bonificacionFr");
 
 const FECHA_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 // TIP_DOC del pedido: "F" = pedido (por defecto), "C" = cotizacion.
@@ -144,6 +155,8 @@ const COLUMNAS_DET = [
   "NUM_LN", "COD_ART", "CNT_MAX", "CNT_MIN", "MON_TOT", "MON_DSC", "LST_PRE", "MON_PRC_MX",
   "MON_PRC_MN", "POR_DSC_AP", "ART_BON", "PORC_IMPUESTO1", "PORC_IMPUESTO2", "PORCENTAJE_IMP1",
   "PORCENTAJE_IMP2", "PORC_EXONERACION", "MONTO_EXONERACION", "ES_CANASTA_BASICA", "ES_OTRO_CARGO",
+  // varchar(20): NUM_LN (texto) de la linea comprada que gana esta bonificada; null en las vendidas.
+  "COD_ART_RFR",
 ];
 
 // Nota de credito: encabezado y lineas de alFAC_ENC_DEV / alFAC_DET_DEV que se aceptan de la app.
@@ -181,8 +194,10 @@ const IND_DEV_NC = {
   M: "Devolucion, mercaderia en mal estado",
   P: "Sin devolucion fisica, solo monto",
 };
-// '0' = articulo vendido; '1' = bonificacion (la app hoy no la manda).
-const ART_BON_NC = ["0", "1"];
+// Solo '0' (articulo vendido). Las lineas bonificadas del CCF (EST_BON 'B') NO se acreditan: en el
+// historial traen PRE_UNI/MONT_LN de lista pero el cliente no las pago (MON_FAC no las incluye), asi que
+// una NC sobre ellas daria credito por mercaderia regalada. La app tampoco las ofrece (nov 2026).
+const ART_BON_NC = ["0"];
 // Catalogo propio de la app. '01' al precio y % de descuento del CCF; '02'/'03' monto por unidad hasta
 // el precio del CCF; '99' exige RAZON_MODIF.
 const MOTIVOS_NC = {
@@ -409,6 +424,8 @@ const errorDescuento = (contexto, p, NUM_PED) => {
   if (!contexto.topesDescuento) return null;
   const topes = contexto.topesDescuento.get(p) || [];
   for (const [i, l] of p.lineas.entries()) {
+    // La bonificada no lleva descuento (su MON_DSC/POR_DSC_AP en 0 lo revisa errorLineasBonificadas).
+    if (esBonificada(l)) continue;
     const codArt = texto(l.COD_ART);
     const tope = topes[i] ? topes[i].tope : 0;
     const vacio = l.POR_DSC_AP === undefined || l.POR_DSC_AP === null || l.POR_DSC_AP === "";
@@ -573,7 +590,7 @@ const esMonto = (v) => v !== "" && v !== null && v !== undefined && Number.isFin
 //    que no se mira CLIENTE_CIA.TIPO_CONTRIBUYENTE (CargaAlMovil lo deja 'F' fijo) ni CONTRIBUYENTE (NIT).
 //  - El CCF debe estar en erpadmin.alFAC_ENC_HIST_FAC de la compania, ser DEL MISMO CLIENTE y no estar
 //    anulado (ANULAR 'S'). No se exige la ruta: el historial repite la factura en varias rutas.
-//  - Por articulo y tipo (ART_BON '0' = vendido -> EST_BON 'V'; '1' = bonificado -> 'B'):
+//  - Por articulo (ART_BON '0' = vendido -> EST_BON 'V'; las bonificadas se rechazan antes, ART_BON_NC):
 //      cantidad de la nota <= SUM(CANT_FAC) - SUM(CANT_DEV) del CCF - lo de otras NC del mismo CCF aun
 //      no procesadas (DOC_PRO 'N' o NULL), con cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA (si > 1;
 //      si no, solo CNT_MAX), igual que utils/topeDescuento.js. Cuenta toda linea (B, M y P): una rebaja
@@ -698,7 +715,7 @@ const validarContraCcf = async (contexto, { COD_CIA, COD_CLT, NUM_REF, porMonto,
 //  - Ruta de la handheld y cliente asignado a la ruta; articulos existentes en ARTICULO.
 //  - Si ya existe con el mismo COD_CLT y HOR_INI es un reenvio (ok, duplicado: true, no se sobrescribe);
 //    si no coincide, otro documento uso el numero: ok: false, conflicto: true (la app renumera).
-//  - IND_DEV debe ser B/M/P, ART_BON 0/1 y COD_MODIFICACION (si viene) 01/02/03/99; con 99, RAZON_MODIF
+//  - IND_DEV debe ser B/M/P, ART_BON 0 (no se acreditan bonificadas) y COD_MODIFICACION (si viene) 01/02/03/99; con 99, RAZON_MODIF
 //    es obligatorio (ver IND_DEV_NC, ART_BON_NC, MOTIVOS_NC).
 //  - Lineas: la PK es COD_ART + IND_DEV + LOTE_HIST + LOTE + ART_BON; no pueden repetirse en la nota.
 //    LOTE y LOTE_HIST se guardan '' si no vienen (columnas NOT NULL).
@@ -779,7 +796,9 @@ const procesarNotaCredito = async (contexto, n) => {
       return falla(`IND_DEV del articulo ${COD_ART} debe ser ${Object.keys(IND_DEV_NC).join(", ")}`);
     }
     if (!ART_BON_NC.includes(texto(linea.ART_BON))) {
-      return falla(`ART_BON del articulo ${COD_ART} debe ser ${ART_BON_NC.join(" o ")}`);
+      return falla(
+        `ART_BON del articulo ${COD_ART} debe ser 0 (vendido): las lineas bonificadas (regaladas) no se acreditan`
+      );
     }
     const fila = { ...tomarColumnas(linea, COLUMNAS_DET_DEV), COD_ART, LOTE: texto(linea.LOTE), LOTE_HIST: texto(linea.LOTE_HIST) };
     const largoDet = excedeLargo(LARGOS_DET_DEV, fila);
@@ -1465,6 +1484,8 @@ const postSyncEnviar = async (req, res) => {
     const promocionales = body.promocionales || [];
     const consecutivos = body.consecutivos || [];
     const cambiosCliente = body.cambiosCliente || [];
+    // ART_BON '1' (app vieja) -> 'B' y COD_ART_RFR limpio, antes de validar y de insertar.
+    normalizarArtBon(pedidos);
 
     // Contexto para validar: rutas de la handheld, sus clientes y los articulos de pedidos y notas de credito.
     const asignaciones = await sequelize.query(
@@ -1503,7 +1524,7 @@ const postSyncEnviar = async (req, res) => {
       divisionesEnvio: divisionesDelEnvio(cambiosCliente),
       // null = validacion de descuento apagada (FR_VALIDAR_DESCUENTO distinto de S).
       topesDescuento: validarDescuentoActiva() && pedidos.length ? await topesDePedidos(pedidos) : null,
-      // Bonificacion permitida por pedido (solo los que traen lineas ART_BON '1'); ver utils/bonificacionFr.js.
+      // Bonificacion permitida por pedido (solo los que traen lineas ART_BON 'B'); ver utils/bonificacionFr.js.
       bonificaciones: pedidos.some(pedidoConBonificacion) ? await calcularBonificacionesPermitidas(pedidos) : null,
     };
 
