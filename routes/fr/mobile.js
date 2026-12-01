@@ -20,10 +20,12 @@ const {
 
 const router = Router();
 const soloRuta = [mobileSession, checkRol(["RUTA"])];
+// /sesion tambien la usa el Supervisor (login sin handheld) para revalidar el token y leer su rol.
+const rutaOSupervisor = [mobileSession, checkRol(["RUTA", "Supervisor"])];
 
 router.post("/registro", postRegistro);
 router.post("/login", postLogin);
-router.get("/sesion", ...soloRuta, getSesion);
+router.get("/sesion", ...rutaOSupervisor, getSesion);
 router.get("/dte/:dte/pdf", ...soloRuta, getDtePdf);
 router.get("/cotizacion/:cia/:pedido/pdf", ...soloRuta, getCotizacionPdfMovil);
 router.get("/recibo/:numDep/pdf", ...soloRuta, getReciboPdfMovil);

@@ -6,6 +6,6 @@ const router = express.Router();
 const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getLineasArticulo);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getLineasArticulo);
 
 module.exports = router;

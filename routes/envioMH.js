@@ -34,7 +34,7 @@ router.post(
 );
 router.post("/contingencia", authMiddleware, checkRol(["Admin"]), contingencia);
 router.post("/envioMail", authMiddleware, checkRol(["Admin","FAC"]), envioMail);
-router.post("/reimprimir", authMiddleware, checkRol(["Admin","FAC"]), reimprimir   );
-router.get("/ticketpdf/:id" , authMiddleware, checkRol(["Admin","FAC"]), ticketPdf )
+router.post("/reimprimir", authMiddleware, checkRol(["Admin","FAC","Supervisor"]), reimprimir   );
+router.get("/ticketpdf/:id" , authMiddleware, checkRol(["Admin","FAC","Supervisor"]), ticketPdf )
 
 module.exports = router;

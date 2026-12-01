@@ -13,24 +13,24 @@ const checkRol = require("../../middleware/rol");
 
 const router = express.Router();
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getAgentesAsocRt);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getAgentesAsocRt);
 router.get(
   "/:agente",
   authMiddleware,
-  checkRol(["Admin", "Fr"]),
+  checkRol(["Admin", "Fr", "Supervisor"]),
   getAgenteAsocRt,
 );
-router.post("/", authMiddleware, checkRol(["Admin", "Fr"]), postAgenteAsocRt);
+router.post("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), postAgenteAsocRt);
 router.put(
   "/:agente",
   authMiddleware,
-  checkRol(["Admin", "Fr"]),
+  checkRol(["Admin", "Fr", "Supervisor"]),
   putAgenteAsocRt,
 );
 router.delete(
   "/:agente",
   authMiddleware,
-  checkRol(["Admin", "Fr"]),
+  checkRol(["Admin", "Fr", "Supervisor"]),
   deleteAgenteAsocRt,
 );
 

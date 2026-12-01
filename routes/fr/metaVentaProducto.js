@@ -17,7 +17,7 @@ const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 const subirExcel = require("../../middleware/subirExcel");
 
-const roles = checkRol(["Admin", "Fr"]);
+const roles = checkRol(["Admin", "Fr", "Supervisor"]);
 
 // Rutas fijas ANTES de /:id para que no las capture el parametro.
 // Manual para la web: plantilla, catalogos y periodos cargados.

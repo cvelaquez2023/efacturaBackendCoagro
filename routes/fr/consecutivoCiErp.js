@@ -10,7 +10,7 @@ const router = express.Router();
 const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getConsecutivosCiErp);
-router.get("/:consecutivo", authMiddleware, checkRol(["Admin", "Fr"]), getConsecutivoCiErp);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getConsecutivosCiErp);
+router.get("/:consecutivo", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getConsecutivoCiErp);
 
 module.exports = router;
