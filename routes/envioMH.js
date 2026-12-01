@@ -24,16 +24,16 @@ router.post("/dte05/:factura/:id", postDte05);
 router.post("/dte11/:factura/:id", postDte11);
 router.post("/dte14/:id",
   authMiddleware,
-  checkRol(["User", "Admin"]), postDte14);
+  checkRol(["User", "Admin", "Supervisor"]), postDte14);
 router.post("/dte07/:factura/:id", postDte07);
 router.post(
   "/invalidacion",
   authMiddleware,
-  checkRol(["User", "Admin","FAC"]),
+  checkRol(["User", "Admin","FAC","Supervisor"]),
   postInvalidar
 );
-router.post("/contingencia", authMiddleware, checkRol(["Admin"]), contingencia);
-router.post("/envioMail", authMiddleware, checkRol(["Admin","FAC"]), envioMail);
+router.post("/contingencia", authMiddleware, checkRol(["Admin","Supervisor"]), contingencia);
+router.post("/envioMail", authMiddleware, checkRol(["Admin","FAC","Supervisor"]), envioMail);
 router.post("/reimprimir", authMiddleware, checkRol(["Admin","FAC","Supervisor"]), reimprimir   );
 router.get("/ticketpdf/:id" , authMiddleware, checkRol(["Admin","FAC","Supervisor"]), ticketPdf )
 
