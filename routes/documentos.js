@@ -11,7 +11,7 @@ router.put("/:fac", authMiddleware, checkRol(["User", "Admin"]), putDocumento);
 router.get(
   "/anulados/:ano/:mes",
   authMiddleware,
-  checkRol(["User", "Admin","FAC"]),
+  checkRol(["User", "Admin","FAC","Supervisor"]),
   getAnulados
 );
 module.exports = router;

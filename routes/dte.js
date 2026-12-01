@@ -21,7 +21,7 @@ router.get("/", authMiddleware, checkRol(["User", "Admin"]), getDteProveedor);
 router.get(
   "/cliente/:fechaI/:fechaF",
   authMiddleware,
-  checkRol(["User", "Admin","FAC"]),
+  checkRol(["User", "Admin","FAC","Supervisor"]),
   getDteCliente
 );
 router.get(
@@ -36,8 +36,8 @@ router.get("/:id", getDteProveedor);
 router.put("/:id2/:id3", putDteProveedor);
 router.post("/", authMiddleware, checkRol(["User", "Admin"]), postDteProveedor);
 router.post("/cp/",authMiddleware,checkRol(["User", "Admin"]), cargarCPSoftland);
-router.get("/descargar/:dte", authMiddleware,checkRol(["User", "Admin","FAC"]), getDteDescargarPdf);
-router.get("/clientes/:dte", authMiddleware,checkRol(["User", "Admin","FAC"]), getCliente);
+router.get("/descargar/:dte", authMiddleware,checkRol(["User", "Admin","FAC","Supervisor"]), getDteDescargarPdf);
+router.get("/clientes/:dte", authMiddleware,checkRol(["User", "Admin","FAC","Supervisor"]), getCliente);
 router.get("/consecutivo/:consecutivo", authMiddleware,checkRol(["User", "Admin"]), getConsecutivo);
 router.post("/consUpdate/:consecutivo",authMiddleware,
   checkRol(["User", "Admin"]), putConsecutivo);

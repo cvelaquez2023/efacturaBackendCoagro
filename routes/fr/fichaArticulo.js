@@ -12,7 +12,7 @@ const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 const subirPdf = require("../../middleware/subirPdf");
 
-const sesion = [authMiddleware, checkRol(["Admin", "Fr"])];
+const sesion = [authMiddleware, checkRol(["Admin", "Fr", "Supervisor"])];
 
 router.get("/", ...sesion, getFichasArticulo);
 router.get("/:articulo/pdf", ...sesion, getFichaArticuloPdf);

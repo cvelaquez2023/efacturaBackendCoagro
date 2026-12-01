@@ -12,10 +12,10 @@ const router = express.Router();
 const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getClientesAsocRt);
-router.get("/:codigo", authMiddleware, checkRol(["Admin", "Fr"]), getClienteAsocRt);
-router.post("/", authMiddleware, checkRol(["Admin", "Fr"]), postClienteAsocRt);
-router.put("/:codigo", authMiddleware, checkRol(["Admin", "Fr"]), putClienteAsocRt);
-router.delete("/:codigo", authMiddleware, checkRol(["Admin", "Fr"]), deleteClienteAsocRt);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getClientesAsocRt);
+router.get("/:codigo", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getClienteAsocRt);
+router.post("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), postClienteAsocRt);
+router.put("/:codigo", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), putClienteAsocRt);
+router.delete("/:codigo", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), deleteClienteAsocRt);
 
 module.exports = router;

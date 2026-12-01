@@ -19,6 +19,11 @@
 // del dispositivo). La primera vez la handheld queda ligada a esa firma
 // (HANDHELD_RT.FIRMA) y despues solo ese equipo puede usarla. Para cambiar de
 // equipo el Admin la libera: PUT /fr/handheldRt/:handheld/liberar.
+//
+// Rol "Supervisor" (lo crea/asigna el Admin desde la web, no por registro): puede
+// hacer login en la app SIN handheld (no valida ni vincula firma, no toma la
+// handheld de ninguna ruta). Recibe handheld: null y rutas: []. /fr/sync sigue
+// siendo solo RUTA; la vista de supervisor usara sus propios endpoints.
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
@@ -28,11 +33,13 @@ const { resolverHandheld } = require("../../utils/handheldMobile");
 const { getPaginacion } = require("../../utils/paginacion");
 
 const ROL_MOBILE = "RUTA";
+const ROL_SUPERVISOR = "Supervisor";
 // Empresa de dte.dbo.empresa a la que pertenecen los usuarios de la app (1 = COAGRO).
 const EMPRESA_MOBILE = parseInt(process.env.MOBILE_EMPRESA || "1", 10);
 const PASSWORD_MIN = 6;
 
 const error = (res, mensaje) => res.send({ result: {}, success: false, errors: [mensaje] });
+const esRolSupervisor = (rol) => String(rol || "").trim().toUpperCase() === ROL_SUPERVISOR.toUpperCase();
 
 // POST /fr/mobile/registro
 // { email, nombres, password, handheld, firma }
@@ -102,8 +109,8 @@ const postLogin = async (req, res) => {
   try {
     const email = String(req.body.email || "").trim();
     const password = String(req.body.password || "");
-    if (!email || !password || !req.body.handheld || !req.body.firma) {
-      return error(res, "Los campos email, password, handheld y firma son obligatorios");
+    if (!email || !password) {
+      return error(res, "Los campos email y password son obligatorios");
     }
 
     const [usuario] = await sequelize.query(
@@ -115,17 +122,27 @@ const postLogin = async (req, res) => {
     if (!usuario || !(await compare(password, usuario.password))) {
       return error(res, "Correo o contrasena incorrectos");
     }
-    if (usuario.rol !== ROL_MOBILE) return error(res, "Este usuario no tiene acceso a la app de rutas");
+    const esSupervisor = esRolSupervisor(usuario.rol);
+    if (usuario.rol !== ROL_MOBILE && !esSupervisor) {
+      return error(res, "Este usuario no tiene acceso a la app de rutas");
+    }
     if (!usuario.confirm) return error(res, "Tu cuenta esta pendiente de aprobacion por un administrador");
     if (!usuario.activo) return error(res, "Tu usuario esta desactivado");
 
-    const hh = await resolverHandheld(req.body.handheld, { firma: req.body.firma, vincular: true });
-    if (hh.error) return error(res, hh.error);
+    // El supervisor no usa handheld: no se valida ni se vincula la firma.
+    let hh = { handheld: null, rutas: [], firma: null };
+    if (!esSupervisor) {
+      if (!req.body.handheld || !req.body.firma) {
+        return error(res, "Los campos handheld y firma son obligatorios");
+      }
+      hh = await resolverHandheld(req.body.handheld, { firma: req.body.firma, vincular: true });
+      if (hh.error) return error(res, hh.error);
+    }
 
     delete usuario.password;
     res.send({
       result: {
-        token: await tokenSignMobile(usuario, hh.handheld.HANDHELD, hh.firma),
+        token: await tokenSignMobile(usuario, hh.handheld ? hh.handheld.HANDHELD : null, hh.firma),
         expiraEn: MOBILE_TOKEN_EXPIRES,
         usuario: {
           usuario_id: usuario.usuario_id,
@@ -276,6 +293,8 @@ const deleteUsuarioMovil = async (req, res) => {
 };
 
 module.exports = {
+  ROL_SUPERVISOR,
+  esRolSupervisor,
   postRegistro,
   postLogin,
   getSesion,

@@ -1,4 +1,4 @@
-// Administracion de usuarios de la app movil (rol RUTA). Solo Admin (ver routes/fr/index.js).
+// Administracion de usuarios de la app movil (rol RUTA). Admin y Supervisor (ver routes/fr/index.js).
 
 const { Router } = require("express");
 const {

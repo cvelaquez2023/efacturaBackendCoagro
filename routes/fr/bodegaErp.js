@@ -9,7 +9,7 @@ const router = express.Router();
 const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getBodegasErp);
-router.get("/:bodega", authMiddleware, checkRol(["Admin", "Fr"]), getBodegaErp);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getBodegasErp);
+router.get("/:bodega", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getBodegaErp);
 
 module.exports = router;

@@ -22,6 +22,7 @@ const tokenSign = async (user) => {
 // dias sin conexion y solo lo usa al sincronizar. `tipo: "mobile"` evita que
 // un token web se use en la sync y viceversa. `firma` es el identificador del
 // equipo: mobileSession lo compara con HANDHELD_RT.FIRMA en cada request.
+// Para el rol Supervisor handheld y firma van en null (no usa handheld).
 const MOBILE_TOKEN_EXPIRES = process.env.MOBILE_TOKEN_EXPIRES || "30d";
 const tokenSignMobile = async (user, handheld, firma) => {
   const sign = jwt.sign(

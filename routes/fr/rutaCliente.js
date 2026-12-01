@@ -13,10 +13,10 @@ const router = express.Router();
 const authMiddleware = require("../../middleware/session");
 const checkRol = require("../../middleware/rol");
 
-router.get("/", authMiddleware, checkRol(["Admin", "Fr"]), getRutasCliente);
-router.get("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr"]), getRutaCliente);
-router.post("/", authMiddleware, checkRol(["Admin", "Fr"]), postRutaCliente);
-router.put("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr"]), putRutaCliente);
-router.delete("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr"]), deleteRutaCliente);
+router.get("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getRutasCliente);
+router.get("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), getRutaCliente);
+router.post("/", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), postRutaCliente);
+router.put("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), putRutaCliente);
+router.delete("/:ruta/:cliente/:dia", authMiddleware, checkRol(["Admin", "Fr", "Supervisor"]), deleteRutaCliente);
 
 module.exports = router;

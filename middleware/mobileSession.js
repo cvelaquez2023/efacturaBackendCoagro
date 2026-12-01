@@ -2,6 +2,7 @@ const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../config/mssql");
 const { verifyToken } = require("../utils/handleJwt");
 const { resolverHandheld } = require("../utils/handheldMobile");
+const { esRolSupervisor } = require("../controllers/fr/mobile");
 
 /**
  * Sesion de la app movil (handheld). Exige el token de POST /fr/mobile/login
@@ -39,6 +40,18 @@ const mobileSession = async (req, res, next) => {
     );
     if (!usuario || !usuario.activo || !usuario.confirm) {
       return noAutorizado(res, "El usuario ya no tiene acceso a la app de rutas");
+    }
+
+    // Supervisor: sesion sin handheld ni rutas (el rol se toma de la BD, no del token).
+    if (esRolSupervisor(usuario.rol)) {
+      req.cliente = [usuario];
+      req.mobile = { usuario, handheld: null, rutas: [], codigosRuta: [] };
+      return next();
+    }
+
+    // Token sin handheld (p. ej. era Supervisor y lo pasaron a RUTA): debe volver a hacer login.
+    if (!dataToken.handheld) {
+      return noAutorizado(res, "Sesion vencida o invalida, vuelve a iniciar sesion");
     }
 
     // La firma del token debe seguir siendo la de la handheld: si el Admin la libera
