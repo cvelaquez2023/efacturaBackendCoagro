@@ -108,7 +108,12 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
   }
   if (bonificados) {
     if (p.TIPO !== "B") {
-      if (bonificados.length) errores.push("Solo una promocion de bonificacion (tipo B) lleva articulos bonificados");
+      if (bonificados.length) {
+        errores.push(
+          "Solo una promocion de bonificacion (tipo B) lleva articulos bonificados. Para dar descuento y " +
+            "regalos a la vez, use tipo B con descuento en los productos."
+        );
+      }
     } else {
       // Cantidad, repetidos y "al menos uno": erroresBonificacion. Aqui solo que exista en el ERP.
       for (const [i, b] of bonificados.entries()) {
@@ -133,6 +138,15 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
       }
       if (p.TIPO === "D" && vacio(prod.DESCUENTO)) errores.push(`${pre}una promocion de descuento requiere descuento`);
       if (p.TIPO === "P" && vacio(prod.PRECIO_ESPECIAL)) errores.push(`${pre}una promocion de precio especial requiere precioEspecial`);
+      // Bonificacion + descuento: en tipo B el descuento es OPCIONAL por producto (mismo CANTIDAD_MIN:
+      // con la cantidad minima o mas se aplica el % y ademas se regalan los bonificados). Precio especial no.
+      if (p.TIPO === "B" && !vacio(prod.PRECIO_ESPECIAL)) {
+        errores.push(`${pre}una promocion de bonificacion puede llevar descuento, pero no precio especial`);
+      }
+      if (!vacio(prod.DESCUENTO)) {
+        const d = Number(prod.DESCUENTO);
+        if (!Number.isFinite(d) || d <= 0 || d > 100) errores.push(`${pre}el descuento debe ser mayor que 0 y hasta 100`);
+      }
       const e = await validarAlcanceValor(prod.ALCANCE, prod.VALOR, pre);
       if (e) errores.push(e);
     }
@@ -342,6 +356,8 @@ const getPromocion = async (req, res) => {
  *   productos: [{ alcance, valor, cantidadMin, descuento, precioEspecial }],
  *   destinos: ["R001", ...],
  *   bonificados: [{ articulo, cantidad }] }   // solo tipo B: uno o varios regalos
+ * Tipo B + descuento: los productos de una bonificacion pueden traer `descuento` (opcional, 0-100):
+ * con cantidadMin o mas se aplica ese % a lo comprado y ademas se regalan los bonificados.
  * Bonificacion proporcional: por cada cantidadMin unidades de un producto se regala `cantidad`
  * de cada articulo de `bonificados`. cantidadMin entero >= numero de regalos distintos (Softland,
  * ver erroresBonificacion). Respuesta con warnings: [...] (cruces con otras promociones B, no bloquea). articuloBonificado/cantidadBonificada (forma vieja) se

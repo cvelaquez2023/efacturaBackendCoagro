@@ -2015,6 +2015,9 @@ const getSyncDescuentos = async (req, res) => {
 //    Ej: CANTIDAD_MIN 10, bonificados Y x1 y Z x2; lleva 25 -> 2 de Y y 4 de Z. Los productos no se
 //    suman entre si. ARTICULO_BONIFICADO / CANTIDAD_BONIFICADA del encabezado quedaron en desuso
 //    (siempre null).
+//  - Bonificacion + descuento: un producto de una promocion B puede traer DESCUENTO (%). Con
+//    cantidad >= CANTIDAD_MIN se aplica ese % a la linea comprada (compite con las demas reglas: gana el
+//    precio mas bajo) Y ademas se regalan los bonificados. Las lineas regaladas siguen sin descuento.
 //  - ALCANCE de producto: A codigo de articulo, L linea (CLASIFICACION3 de /fr/sync/articulos),
 //    T texto contenido en DES_ART (sin distinguir mayusculas).
 //  - Fechas como texto 'YYYY-MM-DD'; FECHA_MODIFICACION 'YYYY-MM-DD HH:mm:ss'.

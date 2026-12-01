@@ -9,6 +9,7 @@ const FrPromocionBonificado = require("./FrPromocionBonificado");
  * TIPO: D = descuento, P = precio especial, B = bonificacion.
  * DESTINO: T = todos, R = rutas, K = tipos de cliente, C = clientes.
  * Bonificacion (TIPO B): los articulos regalados van en FR_PROMOCION_BONIFICADO (uno o varios).
+ * Sus productos pueden traer ademas DESCUENTO (bonificacion + descuento); PRECIO_ESPECIAL no.
  * ARTICULO_BONIFICADO / CANTIDAD_BONIFICADA quedaron en desuso: siempre null
  * (CHECK de la BD tras docs/fr-promocion-bonificados.sql).
  */
