@@ -17,7 +17,7 @@ const authMiddleware = require("../middleware/session");
 const checkRol = require("../middleware/rol");
 const router = express.Router();
 
-router.get("/", authMiddleware, checkRol(["User", "Admin"]), getDteProveedor);
+router.get("/", authMiddleware, checkRol(["User", "Admin", "Supervisor"]), getDteProveedor);
 router.get(
   "/cliente/:fechaI/:fechaF",
   authMiddleware,
@@ -27,19 +27,19 @@ router.get(
 router.get(
   "/proveedor/:ano/:mes/:tipo",
   authMiddleware,
-  checkRol(["User", "Admin"]),
+  checkRol(["User", "Admin", "Supervisor"]),
   getProveedor
 );
 router.get("/observaciones/:dteId", getDteObservaciones);
-router.get("/cp/:id", authMiddleware, checkRol(["User", "Admin"]), getCargaCPSoftland);
+router.get("/cp/:id", authMiddleware, checkRol(["User", "Admin", "Supervisor"]), getCargaCPSoftland);
 router.get("/:id", getDteProveedor);
 router.put("/:id2/:id3", putDteProveedor);
-router.post("/", authMiddleware, checkRol(["User", "Admin"]), postDteProveedor);
-router.post("/cp/",authMiddleware,checkRol(["User", "Admin"]), cargarCPSoftland);
+router.post("/", authMiddleware, checkRol(["User", "Admin", "Supervisor"]), postDteProveedor);
+router.post("/cp/",authMiddleware,checkRol(["User", "Admin", "Supervisor"]), cargarCPSoftland);
 router.get("/descargar/:dte", authMiddleware,checkRol(["User", "Admin","FAC","Supervisor"]), getDteDescargarPdf);
 router.get("/clientes/:dte", authMiddleware,checkRol(["User", "Admin","FAC","Supervisor"]), getCliente);
-router.get("/consecutivo/:consecutivo", authMiddleware,checkRol(["User", "Admin"]), getConsecutivo);
+router.get("/consecutivo/:consecutivo", authMiddleware,checkRol(["User", "Admin", "Supervisor"]), getConsecutivo);
 router.post("/consUpdate/:consecutivo",authMiddleware,
-  checkRol(["User", "Admin"]), putConsecutivo);
+  checkRol(["User", "Admin", "Supervisor"]), putConsecutivo);
 
 module.exports = router;

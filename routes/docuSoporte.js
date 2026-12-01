@@ -7,7 +7,7 @@ const checkRol = require("../middleware/rol");
 
 const router = express.Router();
 
-router.post("/",authMiddleware, checkRol(["Admin"]), postdocsSoporte);
-router.post("/dte14",authMiddleware, checkRol(["Admin"]), postdocsSoporte14);
+router.post("/",authMiddleware, checkRol(["Admin", "Supervisor"]), postdocsSoporte);
+router.post("/dte14",authMiddleware, checkRol(["Admin", "Supervisor"]), postdocsSoporte14);
 
 module.exports = router;
