@@ -15,6 +15,8 @@
  * producto: veces = floor(cantidad / CANTIDAD_MIN) y se regala CANTIDAD * veces de cada articulo
  * de FR_PROMOCION_BONIFICADO (`p.bonificados`, uno o varios).
  *   { promocionId, titulo, porCada, veces, articulos: [{ articulo, cantidadPorVez, cantidad }] }
+ * Bonificacion + descuento: si el producto de una promocion B trae DESCUENTO, ademas de los regalos
+ * ese % entra como candidata de precio (con la misma CANTIDAD_MIN), igual que una promocion D.
  *
  * Alcance de un producto (ALCANCE/VALOR):
  *   A = codigo de articulo exacto
@@ -133,21 +135,26 @@ const calcularPrecio = ({
     if (txt(p.ACTIVA) !== "S" || !esVigente(p, fecha)) continue;
     if (!aplicaDestino(p, { cliente, rutas, tipoCliente })) continue;
 
+    let bonificada = false; // una bonificacion por promocion aunque varios productos coincidan
     for (const prod of p.productos || []) {
       if (!aplicaAlArticulo(prod, articulo) || !cumpleCantidad(prod, cantidad)) continue;
 
       const tipo = txt(p.TIPO);
-      if (tipo === "D" && num(prod.DESCUENTO) !== null && base !== null) {
+      // D descuento y B con descuento (bonificacion + descuento): el % compite con las demas reglas.
+      if ((tipo === "D" || tipo === "B") && num(prod.DESCUENTO) !== null && base !== null) {
         const d = num(prod.DESCUENTO);
-        agregar("PROMOCION", p.ID, `${p.TITULO}: ${d}% de descuento`, base * (1 - d / 100), { descuento: d });
+        const texto = tipo === "B" ? `${d}% de descuento + bonificacion` : `${d}% de descuento`;
+        agregar("PROMOCION", p.ID, `${p.TITULO}: ${texto}`, base * (1 - d / 100), { descuento: d });
       } else if (tipo === "P" && num(prod.PRECIO_ESPECIAL) !== null) {
         agregar("PROMOCION", p.ID, `${p.TITULO}: precio especial`, num(prod.PRECIO_ESPECIAL));
-      } else if (tipo === "B") {
+      }
+      if (tipo === "B" && !bonificada) {
         // Proporcional y por producto: por cada CANTIDAD_MIN unidades de ESTE articulo se regala
         // CANTIDAD de cada articulo de FR_PROMOCION_BONIFICADO (uno o varios).
         const porCada = num(prod.CANTIDAD_MIN);
         const veces = porCada ? Math.floor(cantidad / porCada) : 0;
-        if (veces < 1) break;
+        if (veces < 1) continue;
+        bonificada = true;
         bonificaciones.push({
           promocionId: p.ID,
           titulo: p.TITULO,
@@ -159,7 +166,6 @@ const calcularPrecio = ({
             cantidad: num(b.CANTIDAD) * veces,
           })),
         });
-        break; // una bonificacion por promocion aunque varios productos coincidan
       }
     }
   }
