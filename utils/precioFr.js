@@ -195,6 +195,8 @@ const calcularPrecio = ({
  * Precio base: erpadmin.ARTICULO_PRECIO (mismo origen que la sync de la app) del
  * nivel del cliente (erpadmin.cliente.NIVEL_PRECIO) o del `nivelPrecio` enviado.
  * Datos del articulo (linea = CLASIFICACION_3): CINCOH.ARTICULO.
+ * Tipo de cliente (promociones DESTINO K): el `tipoCliente` enviado o, si no viene,
+ * erpadmin.CLIENTE_CIA.TIPO_CLI del cliente (catalogo alFAC_TIPO_CLI; CINCOH primero).
  */
 const obtenerPrecioVigente = async ({
   cliente,
@@ -224,6 +226,17 @@ const obtenerPrecioVigente = async ({
     );
     nivel = cli ? txt(cli.NIVEL_PRECIO) : "";
     if (!nivel) avisos.push(`El cliente ${cliente} no tiene nivel de precio; no hay precio base.`);
+  }
+
+  let tipo = txt(tipoCliente);
+  if (!tipo && cliente) {
+    const [cia] = await sequelize.query(
+      `SELECT TOP 1 LTRIM(RTRIM(TIPO_CLI)) AS TIPO_CLI FROM COAGRO2.erpadmin.CLIENTE_CIA
+        WHERE COD_CLT = :cliente
+        ORDER BY CASE WHEN COD_CIA = 'CINCOH' THEN 0 ELSE 1 END, COD_CIA`,
+      { replacements: { cliente }, type: QueryTypes.SELECT }
+    );
+    tipo = cia ? txt(cia.TIPO_CLI) : "";
   }
 
   let precioBase = null;
@@ -264,7 +277,7 @@ const obtenerPrecioVigente = async ({
     fecha,
     cliente,
     rutas,
-    tipoCliente,
+    tipoCliente: tipo || undefined,
     condiciones,
     promociones,
   });
@@ -275,6 +288,7 @@ const obtenerPrecioVigente = async ({
     descripcion: art.DESCRIPCION,
     linea: art.CLASIFICACION_3,
     nivelPrecio: nivel || null,
+    tipoCliente: tipo || null,
     fecha,
     cantidad,
     ...resultado,

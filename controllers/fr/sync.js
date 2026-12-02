@@ -20,7 +20,7 @@
 //                     DESGLOSE, TIPO_IMPUESTO, TIPO_TARIFA, PORC_TARIFA,
 //                     NIVEL_PRECIO, ALIAS,                           -> CLIENTE
 //                     COD_CIA, LST_PRE, IND_MON, NOM_CTO, ...,
-//                     SUBTIPODOC }],                                 -> CLIENTE_CIA (mismo objeto)
+//                     SUBTIPODOC, TIPO_CLI }],                       -> CLIENTE_CIA (mismo objeto)
 //     rutaOrden:   [{ RUTA, CLIENTE, DIA, ORDEN }],                 -> alFAC_RUTA_ORDEN
 //     ubicaciones: [],                                              -> CLIENTE_UBICACION (sin fuente)
 //     efectividades: [{ EFECT_VISITA, DESCRIPCION }]                -> EFECT_VISITA_RT (estados de visita)
@@ -80,7 +80,8 @@ const CAMPOS_CLIENTE_CIA = `COD_CLT, COD_CIA, LST_PRE, IND_MON, NOM_CTO, NUM_TEL
   DIVISION_GEOGRAFICA1, DIVISION_GEOGRAFICA2, REGIMEN_TRIB, LOCALIZACION_CONSIGNA, CODIGO,
   RAZONSOCIAL, USA_MONTO_TOPE, MONTO_TOPE, CATEGORIA_TIPO_NIT,
   division_geografica3 AS DIVISION_GEOGRAFICA3, codActividad, desActividad,
-  nomEncargadoCompras, telEncargadoCompras, nomEncargadoPagos, telEncargadoPagos`;
+  nomEncargadoCompras, telEncargadoCompras, nomEncargadoPagos, telEncargadoPagos,
+  TIPO_CLI`;
 
 // SQL Server limita los parametros por consulta (~2100): las listas largas se consultan por lotes.
 const porLotes = async (lista, consulta, tamano = 500) => {
@@ -1996,7 +1997,9 @@ const getSyncDescuentos = async (req, res) => {
 //
 // Los tres mandan SOLO las promociones que le sirven a la handheld (PROMOS_DE_LA_HANDHELD):
 //  - ACTIVA = 'S' y FECHA_FIN >= hoy (vigentes o futuras; la app revisa FECHA_INICIO).
-//  - DESTINO T (todos) o K (tipo de cliente: la app lo compara con COD_TIP_CL de clientesCia).
+//  - DESTINO T (todos) o K (tipo de cliente: la app compara los VALOR de destinos con el TIPO_CLI
+//    de cada cliente de /fr/sync/clientes; catalogo en /fr/sync/tipoCliente). K va siempre, aunque
+//    ningun cliente tenga ese tipo hoy (el tipo se puede cambiar desde la app sin conexion).
 //  - DESTINO R: alguna de sus rutas es de la handheld.
 //  - DESTINO C: alguno de sus clientes esta en RUTA_CLIENTE de las rutas de la handheld.
 //
@@ -2104,6 +2107,76 @@ const getSyncPromocionesDestinos = syncPromocion(
            OR (D.TIPO = 'C' AND D.VALOR IN (${CLIENTES_DE_MIS_RUTAS})))
     ORDER BY D.PROMOCION_ID, D.TIPO, D.VALOR`
 );
+
+//
+// GET /fr/sync/condicionesCliente   (header Authorization: Bearer <token movil>)
+// Condiciones especiales por cliente (web: /fr/condicionCliente) -> erpadmin.FR_CONDICION_CLIENTE.
+// Solo las de los clientes de las rutas de la handheld (RUTA_CLIENTE).
+//
+// Respuesta (result):
+//   condiciones: [{ ID, CLIENTE, ALCANCE, VALOR, DESCUENTO_MAX, PRECIO_ESPECIAL, CANTIDAD_MIN,
+//                   FECHA_INICIO, FECHA_FIN, ACTIVA, FECHA_MODIFICACION }]
+//
+// Notas:
+//  - Solo ACTIVA = 'S' y vigentes o futuras (FECHA_FIN null = no vence, o FECHA_FIN >= hoy);
+//    la app revisa FECHA_INICIO contra la fecha del documento.
+//  - ALCANCE: A codigo de articulo, L linea (CLASIFICACION3 de /fr/sync/articulos),
+//    T texto contenido en DES_ART (sin distinguir mayusculas). Igual que en promociones.
+//  - Aplica si cantidad >= CANTIDAD_MIN (null = cualquier cantidad).
+//  - DESCUENTO_MAX (%) y/o PRECIO_ESPECIAL: cada uno es un precio candidato. Regla igual que la web
+//    (utils/precioFr.js): compiten con promociones y demas descuentos y gana el precio mas bajo
+//    (los descuentos no se suman).
+//  - Fechas como texto 'YYYY-MM-DD'; FECHA_MODIFICACION 'YYYY-MM-DD HH:mm:ss'.
+//  - La app debe reemplazar toda su tabla con lo recibido (lo borrado o desactivado ya no viene).
+const getSyncCondicionesCliente = syncPromocion(
+  "condiciones",
+  "condiciones de cliente",
+  `SELECT C.ID, LTRIM(RTRIM(C.CLIENTE)) AS CLIENTE, C.ALCANCE, LTRIM(RTRIM(C.VALOR)) AS VALOR,
+          CAST(C.DESCUENTO_MAX AS float) AS DESCUENTO_MAX, CAST(C.PRECIO_ESPECIAL AS float) AS PRECIO_ESPECIAL,
+          C.CANTIDAD_MIN,
+          CONVERT(varchar(10), C.FECHA_INICIO, 23) AS FECHA_INICIO,
+          CONVERT(varchar(10), C.FECHA_FIN, 23) AS FECHA_FIN,
+          C.ACTIVA,
+          CONVERT(varchar(19), COALESCE(C.FECHA_MODIFICACION, C.FECHA_CREACION), 120) AS FECHA_MODIFICACION
+     FROM COAGRO2.erpadmin.FR_CONDICION_CLIENTE C
+    WHERE C.ACTIVA = 'S'
+      AND (C.FECHA_FIN IS NULL OR C.FECHA_FIN >= CAST(GETDATE() AS date))
+      AND LTRIM(RTRIM(C.CLIENTE)) IN (SELECT LTRIM(RTRIM(CLIENTE)) FROM COAGRO2.erpadmin.RUTA_CLIENTE WHERE RUTA IN (:rutas))
+    ORDER BY C.CLIENTE, C.FECHA_INICIO, C.ID`
+);
+
+//
+// GET /fr/sync/tipoCliente   (header Authorization: Bearer <token movil>)
+// Catalogo de tipos de cliente (web: /fr/tipoCliente) -> erpadmin.alFAC_TIPO_CLI, COD_CIA = 'COAGRO'.
+// Cada cliente de /fr/sync/clientes trae su tipo en TIPO_CLI (CLIENTE_CIA.TIPO_CLI = CODIGO; null = sin tipo).
+// La app lo cambia con cambiosCliente, CAMPO 'TIPO_CLI'.
+// Es el catalogo completo (no depende de la ruta). No confundir con `tiposCliente` de
+// /fr/sync/clientes, que sale de erpadmin.alFAC_TIP_CLT (otro catalogo).
+//
+// Respuesta (result):
+//   tiposCliente: [{ CODIGO, COD_CIA, DESCRIPCION }]
+//
+// Textos con trim, ordenado por CODIGO. La app debe reemplazar toda su tabla con lo recibido.
+const getSyncTipoCliente = async (req, res) => {
+  try {
+    const tiposCliente = await sequelize.query(
+      `SELECT LTRIM(RTRIM(CODIGO)) AS CODIGO, LTRIM(RTRIM(COD_CIA)) AS COD_CIA,
+              LTRIM(RTRIM(DESCRIPCION)) AS DESCRIPCION
+         FROM COAGRO2.erpadmin.alFAC_TIPO_CLI
+        WHERE COD_CIA = 'COAGRO'
+        ORDER BY CODIGO`,
+      { type: QueryTypes.SELECT }
+    );
+    res.send({ result: { tiposCliente }, success: true, errors: [] });
+  } catch (error) {
+    console.log(error);
+    res.send({
+      result: {},
+      success: false,
+      errors: ["Error al preparar la sincronizacion de tipos de cliente"],
+    });
+  }
+};
 
 //
 // GET /fr/sync/promocionales   (header Authorization: Bearer <token movil>)
@@ -2381,6 +2454,8 @@ module.exports = {
   getSyncPromociones,
   getSyncPromocionesProductos,
   getSyncPromocionesDestinos,
+  getSyncCondicionesCliente,
+  getSyncTipoCliente,
   getSyncDescuentos,
   getSyncMetas,
   getSyncRecibosPendientes,

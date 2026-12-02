@@ -64,6 +64,7 @@ const models = {
   proveedorMetaModel: require("./fr/ProveedorMeta"),
   metaVentaProductoModel: require("./fr/MetaVentaProducto"),
   frCondicionClienteModel: require("./fr/FrCondicionCliente"),
+  tipoCliModel: require("./fr/TipoCli"),
   frPromocionModel: require("./fr/FrPromocion"),
   frPromocionProductoModel: require("./fr/FrPromocionProducto"),
   frPromocionDestinoModel: require("./fr/FrPromocionDestino"),

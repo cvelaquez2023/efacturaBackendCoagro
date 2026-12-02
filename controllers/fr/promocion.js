@@ -1,4 +1,4 @@
-const { Op } = require("sequelize");
+const { Op, QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const {
   frPromocionModel,
@@ -162,8 +162,21 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
         if (!ruta) errores.push(`La ruta ${d.VALOR} no existe en el modulo de rutas`);
       }
     }
-    // K (tipo de cliente) y C (cliente): sin validar hasta que existan sus tablas
-    // (ver docs/pendientes-fr-promociones.sql).
+    // K (tipo de cliente): CODIGO del catalogo erpadmin.alFAC_TIPO_CLI (COD_CIA 'COAGRO', web
+    // /fr/tipoCliente); se compara con CLIENTE_CIA.TIPO_CLI del cliente.
+    if (p.DESTINO === "K" && destinos.length) {
+      const codigos = destinos.map((d) => d.VALOR);
+      const existentes = await sequelize.query(
+        `SELECT LTRIM(RTRIM(CODIGO)) AS CODIGO FROM COAGRO2.erpadmin.alFAC_TIPO_CLI
+          WHERE COD_CIA = 'COAGRO' AND CODIGO IN (:codigos)`,
+        { replacements: { codigos }, type: QueryTypes.SELECT }
+      );
+      const hay = new Set(existentes.map((t) => t.CODIGO.toUpperCase()));
+      for (const c of codigos) {
+        if (!hay.has(String(c).toUpperCase())) errores.push(`El tipo de cliente ${c} no existe`);
+      }
+    }
+    // C (cliente): sin validar hasta que exista su tabla (ver docs/pendientes-fr-promociones.sql).
   }
   return errores;
 };

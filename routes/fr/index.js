@@ -50,6 +50,8 @@ router.use("/lider", require("./lider"));
 router.use("/proveedorMeta", require("./proveedorMeta"));
 router.use("/metaVentaProducto", require("./metaVentaProducto"));
 router.use("/condicionCliente", require("./condicionCliente"));
+router.use("/tipoCliente", require("./tipoCliente"));
+router.use("/clienteTipo", require("./clienteTipo"));
 router.use("/promocion", require("./promocion"));
 router.use("/precioVigente", require("./precioVigente"));
 router.use("/lineaArticulo", require("./lineaArticulo"));

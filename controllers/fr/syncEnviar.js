@@ -1218,6 +1218,7 @@ const procesarPromocional = async (contexto, p) => {
 //    Incluye ALIAS (nombre comercial, max 80; "" -> NULL).
 //  - Campos de CLIENTE_CIA: la fila de COD_CIA si viene; si no, la misma que manda /fr/sync/clientes
 //    (CINCOH primero). Si el cliente no tiene fila en CLIENTE_CIA: ok false (no se crea).
+//  - TIPO_CLI (CLIENTE_CIA) debe existir en erpadmin.alFAC_TIPO_CLI (COD_CIA 'COAGRO'); "" -> NULL.
 //  - NIVEL_PRECIO debe existir en NIVEL_LISTA. NO se toca LST_PRE: en NIVEL_LISTA todos los niveles
 //    tienen LISTA 1, mientras los clientes usan LST_PRE 8; copiarla cambiaria sus precios.
 //  - DIAS_VISITA (RUTA_CLIENTE): un cliente solo tiene UN dia por ruta (misma regla que el CRUD
@@ -1260,6 +1261,12 @@ const CAMPOS_CAMBIO_CLIENTE = {
     tabla: "cia", columna: "COD_TIP_CL", tipo: "catalogo", largo: 8, nombre: "tipo de cliente",
     existe: `SELECT 1 AS OK FROM COAGRO2.erpadmin.alFAC_TIP_CLT WHERE COD_TIP_CL = :valor`,
   },
+  // Tipo de cliente nuevo (catalogo erpadmin.alFAC_TIPO_CLI, COD_CIA 'COAGRO'; web /fr/tipoCliente).
+  // "" -> NULL (se permite quitarlo).
+  TIPO_CLI: {
+    tabla: "cia", columna: "TIPO_CLI", tipo: "catalogo", largo: 8, nombre: "tipo de cliente", vacio: "null",
+    existe: `SELECT 1 AS OK FROM COAGRO2.erpadmin.alFAC_TIPO_CLI WHERE COD_CIA = 'COAGRO' AND CODIGO = :valor`,
+  },
   DIA_CRE: { tabla: "cia", columna: "DIA_CRE", ...numero(0, 99999, true) },
   LIM_CRE: { tabla: "cia", columna: "LIM_CRE", ...numero(0, 1e12) },
   POR_EXC_VT: { tabla: "cia", columna: "POR_EXC_VT", ...numero(0, 100) },
@@ -1296,7 +1303,7 @@ const valorCambioCliente = async (CAMPO, def, VALOR) => {
     return { error: `${CAMPO} supera el largo permitido (${def.largo} caracteres)` };
   }
   if (def.tipo === "catalogo") {
-    if (!t) return { error: `${CAMPO} es obligatorio` };
+    if (!t) return def.vacio === "null" ? { valor: null } : { error: `${CAMPO} es obligatorio` };
     const [fila] = await sequelize.query(def.existe, { replacements: { valor: t }, type: QueryTypes.SELECT });
     if (!fila) return { error: `El ${def.nombre} ${t} no existe` };
     return { valor: t };

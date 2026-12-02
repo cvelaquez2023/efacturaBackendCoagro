@@ -7,7 +7,8 @@ const { obtenerPrecioVigente, hoyISO } = require("../../utils/precioFr");
  * - cliente: para su nivel de precio (erpadmin.cliente) y sus condiciones especiales.
  * - nivelPrecio: opcional, fuerza el nivel (si no hay cliente o para comparar).
  * - ruta: una o varias separadas por coma; para promociones dirigidas a rutas.
- * - tipoCliente: para promociones dirigidas a tipos de cliente (aun no hay tabla).
+ * - tipoCliente: opcional, fuerza el tipo (CODIGO de /fr/tipoCliente) para promociones dirigidas a
+ *   tipos de cliente (DESTINO K). Si no viene, se usa CLIENTE_CIA.TIPO_CLI del cliente.
  * - fecha: hoy por defecto. cantidad: 1 por defecto (para CANTIDAD_MIN).
  *
  * La regla esta en utils/precioFr.js (la misma que usara la app).
