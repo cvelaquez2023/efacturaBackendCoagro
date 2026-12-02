@@ -4,7 +4,7 @@
 //
 // Regla: la MISMA de la web y de la app (utils/precioFr.js -> calcularPrecio, promociones TIPO 'B'):
 //   - Promociones ACTIVA 'S', vigentes en FEC_PED, dirigidas al pedido: DESTINO T, R (ruta del pedido
-//     = COD_ZON), C (COD_CLT) o K (CLIENTE_CIA.COD_TIP_CL del cliente).
+//     = COD_ZON), C (COD_CLT) o K (CLIENTE_CIA.TIPO_CLI del cliente, catalogo alFAC_TIPO_CLI).
 //   - Por cada articulo VENDIDO (lineas con ART_BON distinto de 'B'; si el articulo va en varias
 //     lineas se suman, tambien las partes de una linea que la app partio): veces = floor(cantidad / CANTIDAD_MIN) del producto de la promocion que lo
 //     incluye (ALCANCE A codigo, L CLASIFICACION3, T texto en DES_ART), y se permite
@@ -89,7 +89,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
     ),
     porLotes(clientes, (lote) =>
       sequelize.query(
-        `SELECT LTRIM(RTRIM(COD_CLT)) AS COD_CLT, LTRIM(RTRIM(COD_TIP_CL)) AS COD_TIP_CL, COD_CIA
+        `SELECT LTRIM(RTRIM(COD_CLT)) AS COD_CLT, LTRIM(RTRIM(TIPO_CLI)) AS TIPO_CLI, COD_CIA
            FROM COAGRO2.erpadmin.CLIENTE_CIA WHERE COD_CLT IN (:lote)
           ORDER BY CASE WHEN COD_CIA = 'CINCOH' THEN 0 ELSE 1 END`,
         { replacements: { lote }, type: QueryTypes.SELECT }
@@ -124,7 +124,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
 
   const articuloDe = new Map(articulos.map((a) => [norm(a.COD_ART), a]));
   const tipoDe = new Map();
-  for (const t of tipos) if (!tipoDe.has(norm(t.COD_CLT))) tipoDe.set(norm(t.COD_CLT), t.COD_TIP_CL);
+  for (const t of tipos) if (!tipoDe.has(norm(t.COD_CLT))) tipoDe.set(norm(t.COD_CLT), t.TIPO_CLI);
 
   for (const p of conBonif) {
     const enc = p.encabezado || {};

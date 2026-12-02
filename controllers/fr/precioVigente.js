@@ -6,11 +6,16 @@ const { obtenerPrecioVigente, hoyISO } = require("../../utils/precioFr");
  * - articulo: obligatorio.
  * - cliente: para su nivel de precio (erpadmin.cliente) y sus condiciones especiales.
  * - nivelPrecio: opcional, fuerza el nivel (si no hay cliente o para comparar).
+ * - moneda: opcional; si viene, se prefiere el precio de esa moneda (como la app con la MONEDA del
+ *   pedido). Sin moneda no hay preferencia. Seleccion del precio: utils/precioListaFr.js.
  * - ruta: una o varias separadas por coma; para promociones dirigidas a rutas.
- * - tipoCliente: para promociones dirigidas a tipos de cliente (aun no hay tabla).
+ * - tipoCliente: opcional, fuerza el tipo (CODIGO de /fr/tipoCliente) para promociones dirigidas a
+ *   tipos de cliente (DESTINO K). Si no viene, se usa CLIENTE_CIA.TIPO_CLI del cliente.
  * - fecha: hoy por defecto. cantidad: 1 por defecto (para CANTIDAD_MIN).
  *
- * La regla esta en utils/precioFr.js (la misma que usara la app).
+ * La regla esta en utils/precioFr.js (la misma que usara la app). Ademas de precioFinal, devuelve
+ * precioLinea (precio unitario con que se factura: el precio especial del cliente si gana el
+ * combinado "especial + %", si no el base) y descuentoMaxLinea (% maximo encima de precioLinea).
  */
 const getPrecioVigente = async (req, res) => {
   try {
@@ -42,6 +47,7 @@ const getPrecioVigente = async (req, res) => {
       rutas,
       tipoCliente: String(req.query.tipoCliente || "").trim() || undefined,
       nivelPrecio: String(req.query.nivelPrecio || "").trim() || undefined,
+      moneda: String(req.query.moneda || "").trim() || undefined,
     });
 
     if (data.error) {

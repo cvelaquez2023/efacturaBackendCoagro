@@ -10,6 +10,19 @@
  *   -> gana la que deja el precio MAS BAJO. Los descuentos NO se suman.
  *   -> si ninguna regla baja el precio base, se queda el precio base.
  *
+ * Precio especial + % (combinado, igual que la app): de las condiciones del cliente que aplican
+ * (activas, vigentes, incluyen el articulo, cantidad >= CANTIDAD_MIN), las de ALCANCE 'A' con
+ * PRECIO_ESPECIAL >= 0 y round2(PRECIO_ESPECIAL) < round2(base) dan el precio especial (el mas bajo).
+ * Encima se permite maxDesc = el mayor DESCUENTO_MAX de TODAS esas condiciones (cualquier alcance;
+ * 0 si ninguna). Candidata = round2(especial * (1 - maxDesc / 100)), con precioLinea = especial: la
+ * linea se factura a `especial` y el vendedor aplica de 0 a maxDesc %. Encima del especial no cuentan
+ * promociones ni otros %. En empate (+-0.005) gana el combinado.
+ * Resultado: precioLinea (precio unitario con el que se factura: el especial si gano el combinado, si
+ * no el base) y descuentoMaxLinea (% maximo encima de precioLinea: maxDesc si gano el combinado; si
+ * no, el descuentoEfectivo de la regla ganadora, 0 si no hubo).
+ * Nota: la web no considera DESCUENTO_CLIART ni CLIENTE_CIA.DESCUENTO (la app si, en el tope de la
+ * lista; ver utils/topeDescuento.js).
+ *
  * Bonificaciones (promocion TIPO B) no cambian el precio: se devuelven aparte
  * en `bonificaciones` si el producto y la cantidad minima aplican. Son PROPORCIONALES y por
  * producto: veces = floor(cantidad / CANTIDAD_MIN) y se regala CANTIDAD * veces de cada articulo
@@ -28,6 +41,7 @@
  */
 const { QueryTypes, Op } = require("sequelize");
 const { sequelize } = require("../config/mssql");
+const { cargarPreciosLista, precioListaDe } = require("./precioListaFr");
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
@@ -115,6 +129,8 @@ const calcularPrecio = ({
   };
 
   // 1) Condiciones especiales del cliente
+  let especialA = null; // { precio, condicion } el precio especial A mas bajo que baja el base
+  let maxDesc = 0;
   for (const c of condiciones) {
     if (txt(c.ACTIVA) !== "S" || !esVigente(c, fecha)) continue;
     if (cliente && txt(c.CLIENTE).toUpperCase() !== txt(cliente).toUpperCase()) continue;
@@ -128,6 +144,24 @@ const calcularPrecio = ({
     if (especial !== null) {
       agregar("CONDICION", c.ID, `Precio especial (${c.ALCANCE}: ${c.VALOR})`, especial);
     }
+    if (desc !== null && desc > 0) maxDesc = Math.max(maxDesc, Math.min(100, desc));
+    if (
+      txt(c.ALCANCE) === "A" && especial !== null && especial >= 0 && base !== null &&
+      redondear(especial) < redondear(base) && (especialA === null || redondear(especial) < especialA.precio)
+    ) {
+      especialA = { precio: redondear(especial), condicion: c };
+    }
+  }
+  // Precio especial + hasta maxDesc % encima (combinado).
+  if (especialA) {
+    const { precio: esp, condicion: c } = especialA;
+    agregar(
+      "CONDICION",
+      c.ID,
+      `Precio especial $${esp.toFixed(2)} + hasta ${maxDesc}% (${c.ALCANCE}: ${c.VALOR})`,
+      esp * (1 - maxDesc / 100),
+      { precioLinea: esp, descuento: maxDesc, combinado: true }
+    );
   }
 
   // 2) Promociones de temporada dirigidas al cliente
@@ -171,19 +205,26 @@ const calcularPrecio = ({
   }
 
   // 3) Gana el precio mas bajo; si ninguna regla baja el base, queda el base.
-  candidatas.sort((a, b) => a.precio - b.precio);
+  //    Empate (+-0.005): gana el combinado (precio especial + %).
+  candidatas.sort((a, b) => {
+    if (Math.abs(a.precio - b.precio) <= 0.005) return (b.combinado ? 1 : 0) - (a.combinado ? 1 : 0);
+    return a.precio - b.precio;
+  });
   let reglaAplicada = null;
   let precioFinal = base === null ? null : redondear(base);
   if (candidatas.length && (precioFinal === null || candidatas[0].precio < precioFinal)) {
     reglaAplicada = candidatas[0];
     precioFinal = candidatas[0].precio;
   }
+  const descuentoEfectivo = base && precioFinal !== null ? redondear(((base - precioFinal) / base) * 100) : null;
+  const combinado = !!(reglaAplicada && reglaAplicada.combinado);
 
   return {
     precioBase: base === null ? null : redondear(base),
     precioFinal,
-    descuentoEfectivo:
-      base && precioFinal !== null ? redondear(((base - precioFinal) / base) * 100) : null,
+    descuentoEfectivo,
+    precioLinea: combinado ? reglaAplicada.precioLinea : base === null ? null : redondear(base),
+    descuentoMaxLinea: combinado ? reglaAplicada.descuento : descuentoEfectivo || 0,
     reglaAplicada,
     candidatas,
     bonificaciones,
@@ -195,6 +236,8 @@ const calcularPrecio = ({
  * Precio base: erpadmin.ARTICULO_PRECIO (mismo origen que la sync de la app) del
  * nivel del cliente (erpadmin.cliente.NIVEL_PRECIO) o del `nivelPrecio` enviado.
  * Datos del articulo (linea = CLASIFICACION_3): CINCOH.ARTICULO.
+ * Tipo de cliente (promociones DESTINO K): el `tipoCliente` enviado o, si no viene,
+ * erpadmin.CLIENTE_CIA.TIPO_CLI del cliente (catalogo alFAC_TIPO_CLI; CINCOH primero).
  */
 const obtenerPrecioVigente = async ({
   cliente,
@@ -204,6 +247,7 @@ const obtenerPrecioVigente = async ({
   rutas = [],
   tipoCliente,
   nivelPrecio,
+  moneda,
 }) => {
   // Se requieren aqui para evitar dependencia circular models <-> utils.
   const { frCondicionClienteModel, frPromocionModel } = require("../models");
@@ -226,16 +270,25 @@ const obtenerPrecioVigente = async ({
     if (!nivel) avisos.push(`El cliente ${cliente} no tiene nivel de precio; no hay precio base.`);
   }
 
+  let tipo = txt(tipoCliente);
+  if (!tipo && cliente) {
+    const [cia] = await sequelize.query(
+      `SELECT TOP 1 LTRIM(RTRIM(TIPO_CLI)) AS TIPO_CLI FROM COAGRO2.erpadmin.CLIENTE_CIA
+        WHERE COD_CLT = :cliente
+        ORDER BY CASE WHEN COD_CIA = 'CINCOH' THEN 0 ELSE 1 END, COD_CIA`,
+      { replacements: { cliente }, type: QueryTypes.SELECT }
+    );
+    tipo = cia ? txt(cia.TIPO_CLI) : "";
+  }
+
   let precioBase = null;
   if (nivel) {
-    const [precio] = await sequelize.query(
-      `SELECT TOP 1 PRECIO FROM COAGRO2.erpadmin.ARTICULO_PRECIO
-        WHERE ARTICULO = :articulo AND NIVEL_PRECIO = :nivel
-        ORDER BY VERSION DESC, VERSION_ARTICULO DESC`,
-      { replacements: { articulo, nivel }, type: QueryTypes.SELECT }
-    );
-    precioBase = precio ? num(precio.PRECIO) : null;
-    if (precioBase === null) avisos.push(`El articulo ${articulo} no tiene precio en el nivel ${nivel}.`);
+    // Misma seleccion que la app y que la validacion del envio (utils/precioListaFr.js).
+    const filas = await cargarPreciosLista([art.ARTICULO], [nivel]);
+    precioBase = precioListaDe(filas, { articulo: art.ARTICULO, nivel, moneda, fecha });
+    if (precioBase === null) {
+      avisos.push(`El articulo ${articulo} no tiene precio vigente el ${fecha} en el nivel ${nivel}.`);
+    }
   }
 
   const vigenteWhere = {
@@ -264,7 +317,7 @@ const obtenerPrecioVigente = async ({
     fecha,
     cliente,
     rutas,
-    tipoCliente,
+    tipoCliente: tipo || undefined,
     condiciones,
     promociones,
   });
@@ -275,6 +328,7 @@ const obtenerPrecioVigente = async ({
     descripcion: art.DESCRIPCION,
     linea: art.CLASIFICACION_3,
     nivelPrecio: nivel || null,
+    tipoCliente: tipo || null,
     fecha,
     cantidad,
     ...resultado,

@@ -17,23 +17,16 @@ EXEC COAGRO2.sys.sp_refreshview 'erpadmin.V_UBICACIONES_VISITA';
 
 
 /* ---------------------------------------------------------------------
-   2) PENDIENTE: catalogo de TIPOS DE CLIENTE.
-      Hoy FR_PROMOCION_DESTINO con TIPO = 'K' guarda el tipo como texto
-      libre y NO se valida. /fr/tipoCliente NO existe todavia y la web
-      usa una lista fija.
-      Cuando se cree la tabla:
-        - crear modelo, CRUD y GET /fr/tipoCliente;
-        - validar FR_PROMOCION_DESTINO (TIPO='K') contra ella en
-          controllers/fr/promocion.js (validarPromocion);
-        - definir de donde sale el tipo de cada cliente, para que
-          utils/precioFr.js lo tome solo (hoy llega por ?tipoCliente=).
+   2) HECHO (dic 2026): catalogo de TIPOS DE CLIENTE.
+      Tabla erpadmin.alFAC_TIPO_CLI (CRUD /fr/tipoCliente, app
+      /fr/sync/tipoCliente). El tipo de cada cliente es
+      erpadmin.CLIENTE_CIA.TIPO_CLI (web /fr/clienteTipo, app
+      cambiosCliente CAMPO 'TIPO_CLI').
+        - FR_PROMOCION_DESTINO (TIPO='K') se valida contra el catalogo
+          en controllers/fr/promocion.js (validarPromocion);
+        - utils/precioFr.js toma CLIENTE_CIA.TIPO_CLI si no llega
+          ?tipoCliente=; utils/bonificacionFr.js tambien usa TIPO_CLI.
    --------------------------------------------------------------------- */
--- Ejemplo de estructura (AJUSTAR antes de correr):
--- CREATE TABLE COAGRO2.erpadmin.FR_TIPO_CLIENTE (
---     TIPO_CLIENTE VARCHAR(10)  NOT NULL PRIMARY KEY,
---     DESCRIPCION  VARCHAR(60)  NOT NULL,
---     ACTIVO       CHAR(1)      NOT NULL DEFAULT 'S' CHECK (ACTIVO IN ('S','N'))
--- );
 
 
 /* ---------------------------------------------------------------------

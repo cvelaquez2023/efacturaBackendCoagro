@@ -3,7 +3,7 @@
 // handheld del token (RUTA_ASIGNADA_RT), no de la URL.
 // Queda como GET /fr/sync/clientes, /clientesCia, /articulos, /lotes, /precios, /cobros, /cobrosAgente, /cobrosOtros, /consecutivos, /configuracion, /cotizaciones, /historialPedidos, /historialFacturas,
 // /historialPedidosRuta, /historialFacturasRuta, /cuentasBanco, /recibosPendientes, /metas, /descuentos,
-// /promociones, /promocionesProductos, /promocionesDestinos, /promocionesBonificados, /promocionales, /notasCredito, /inventarios, /empresa y /municipios,
+// /promociones, /promocionesProductos, /promocionesDestinos, /promocionesBonificados, /condicionesCliente, /tipoCliente, /promocionales, /notasCredito, /inventarios, /empresa y /municipios,
 // y POST /fr/sync/enviar (la handheld sube lo registrado sin conexion, incluidos depositos).
 
 const { Router } = require("express");
@@ -34,6 +34,8 @@ const {
   getSyncPromocionesProductos,
   getSyncPromocionesDestinos,
   getSyncPromocionesBonificados,
+  getSyncCondicionesCliente,
+  getSyncTipoCliente,
   getSyncPromocionales,
   getSyncNotasCredito,
   getSyncInventarios,
@@ -72,6 +74,8 @@ router.get("/promociones", getSyncPromociones);
 router.get("/promocionesProductos", getSyncPromocionesProductos);
 router.get("/promocionesDestinos", getSyncPromocionesDestinos);
 router.get("/promocionesBonificados", getSyncPromocionesBonificados);
+router.get("/condicionesCliente", getSyncCondicionesCliente);
+router.get("/tipoCliente", getSyncTipoCliente);
 router.get("/promocionales", getSyncPromocionales);
 router.get("/notasCredito", getSyncNotasCredito);
 router.get("/inventarios", getSyncInventarios);
