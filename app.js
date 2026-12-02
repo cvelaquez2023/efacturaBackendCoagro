@@ -6,6 +6,8 @@ const https = require("https");
 const { dbConnect } = require("./config/mssql");
 const bodyParser = require("body-parser");
 const { startCron } = require("./cron/envioDte");
+const { startCronCargaAlErp } = require("./cron/cargaAlErp");
+const { startCronCargaAlMovil } = require("./cron/cargaAlMovil");
 const app = express();
 app.use(cors());
 // La handheld sube en un solo request todo lo registrado sin conexion: sin limite de tamano.
@@ -22,6 +24,8 @@ app.use("/api/v1", require("./routes"));
 app.listen(port, () => {
   console.log("tu app esta lista por http://localhost:" + port);
   startCron();
+  startCronCargaAlErp();
+  startCronCargaAlMovil();
 });
 
 dbConnect();
