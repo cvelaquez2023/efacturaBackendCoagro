@@ -33,7 +33,16 @@ const authMiddleware = async (req, res, next) => {
         type: QueryTypes.SELECT,
       }
     );
-       
+
+    // Usuario desactivado despues de iniciar sesion: su token deja de servir.
+    if (cliente.length && (cliente[0].activo === false || cliente[0].activo === 0)) {
+      return res.send({
+        result: {},
+        success: false,
+        errors: ["Usuario desactivado"],
+      });
+    }
+
     nuevo = JSON.stringify(cliente);
     nuevo = JSON.parse(nuevo);
 

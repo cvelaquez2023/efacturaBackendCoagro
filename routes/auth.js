@@ -21,10 +21,13 @@ const {
   dirClienteUpdate,
   listarUser,
 } = require("../controllers/auth");
+const { putUsuario } = require("../controllers/usuarioWeb");
 const authMiddleware = require("../middleware/session");
 const checkRol = require("../middleware/rol");
 //Listar User
 router.get("/listarUsuario", authMiddleware, checkRol(["Admin"]), listarUser);
+//Editar usuario (rol, nombre, activo, contrasena): solo Admin, misma empresa
+router.put("/usuario/:id", authMiddleware, checkRol(["Admin"]), putUsuario);
 //Crear Clientes
 router.post("/register", authMiddleware, checkRol(["Admin"]), registerCtrl);
 //Activar Cuentas

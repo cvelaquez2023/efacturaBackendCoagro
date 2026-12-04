@@ -111,6 +111,14 @@ const loginCtrl = async (req, res) => {
           errors: ["Cuenta no esta Activa"],
         });
       }
+      // Usuario desactivado desde Usuarios -> Editar (PUT /auth/usuario/:id).
+      if (element.activo === false || element.activo === 0) {
+        return res.send({
+          result: {},
+          success: false,
+          errors: ["Usuario desactivado"],
+        });
+      }
 
       const hashPassword = element.password;
 

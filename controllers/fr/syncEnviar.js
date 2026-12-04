@@ -146,6 +146,7 @@
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const { calcularTopesDescuento } = require("../../utils/topeDescuento");
+const { guardarUbicacion } = require("../../utils/ubicacionCliente");
 const {
   calcularBonificacionesPermitidas,
   errorBonificacion,
@@ -322,23 +323,8 @@ const procesarUbicacion = async (contexto, u) => {
   if (error) return { ...salida, ok: false, error };
 
   try {
-    await sequelize.query(
-      `MERGE COAGRO2.erpadmin.CLIENTE_UBICACION AS T
-       USING (SELECT :RUTA AS RUTA, :CLIENTE AS CLIENTE) AS S
-          ON T.RUTA = S.RUTA AND T.CLIENTE = S.CLIENTE
-        WHEN MATCHED THEN UPDATE SET LATITUD = :LATITUD, LONGITUD = :LONGITUD, ALTITUD = :ALTITUD
-        WHEN NOT MATCHED THEN INSERT (RUTA, CLIENTE, LATITUD, LONGITUD, ALTITUD)
-             VALUES (:RUTA, :CLIENTE, :LATITUD, :LONGITUD, :ALTITUD);`,
-      {
-        replacements: {
-          RUTA,
-          CLIENTE,
-          LATITUD: u.LATITUD ?? null,
-          LONGITUD: u.LONGITUD ?? null,
-          ALTITUD: u.ALTITUD ?? null,
-        },
-      }
-    );
+    // Mismo MERGE que la web (utils/ubicacionCliente.js); tambien pone FECHA_ACT si la columna existe.
+    await guardarUbicacion({ RUTA, CLIENTE, LATITUD: u.LATITUD, LONGITUD: u.LONGITUD, ALTITUD: u.ALTITUD });
     return { ...salida, ok: true };
   } catch (e) {
     console.log(e);
