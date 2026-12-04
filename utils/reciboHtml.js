@@ -119,6 +119,14 @@ function montoALetras(valor) {
   return `${enteroALetras(entero)} CON ${centavos}/100`;
 }
 
+// Formas con número de referencia y cómo se nombran en las referencias del recibo.
+const NOMBRE_REFERENCIA = {
+  TRANSFERENCIA: 'Transferencia',
+  DEPOSITO: 'Depósito, boleta',
+  TRANSFER365: 'Transfer 365, ref.',
+  LINK_PAGO: 'Link de pago, ref.',
+};
+
 // ---------------------------------------------------------------------------------------------------
 // Filas de la tabla "Tipo de pago": la primera lleva el documento con efectivo, transferencia,
 // depósito y el primer cheque; cada cheque adicional va en su propia fila.
@@ -128,7 +136,9 @@ function filasRecibo(r) {
   const base = {
     factura: r.documento,
     efectivo: suma('EFECTIVO'),
-    transferencia: suma('TRANSFERENCIA'),
+    // Transfer 365 y Link de pago van en la columna Transferencia (en el servidor van en MON_TRA); su
+    // detalle sale en las referencias.
+    transferencia: suma('TRANSFERENCIA') + suma('TRANSFER365') + suma('LINK_PAGO'),
     deposito: suma('DEPOSITO'),
     estado: r.cancelado ? 'CANCELADO' : 'ABONO',
   };
@@ -152,9 +162,13 @@ function htmlRecibo(r, { logo = '' } = {}) {
   const filas = filasRecibo(r);
   const estado = r.cancelado ? 'CANCELADO' : 'ABONO';
   const referencias = r.formas
-    .filter((x) => (x.forma === 'TRANSFERENCIA' || x.forma === 'DEPOSITO') && x.transaccion)
-    .map((x) => `${x.forma === 'DEPOSITO' ? 'Depósito, boleta' : 'Transferencia'} No. ${x.transaccion} — ${formatMonto(x.monto)}${x.cuentaDeposito ? ` (${x.cuentaDeposito})` : ''}`);
-  const textoCuenta = (c) => [c.nombreCuenta, `Cta. ${c.cuenta}`].filter(Boolean).join(' · ');
+    .filter((x) => NOMBRE_REFERENCIA[x.forma] && x.transaccion)
+    .map((x) => `${NOMBRE_REFERENCIA[x.forma]} No. ${x.transaccion} — ${formatMonto(x.monto)}${x.cuentaDeposito ? ` (${x.cuentaDeposito})` : ''}`);
+  // La cuenta del efectivo (CTA_BCO 'EFECTIVO' en alCXC_CTA_BCO) sale como "Efectivo · Cta. Efectivo".
+  const textoCuenta = (c) =>
+    String(c.cuenta ?? '').trim().toUpperCase() === 'EFECTIVO'
+      ? 'Efectivo · Cta. Efectivo'
+      : [c.nombreCuenta, `Cta. ${c.cuenta}`].filter(Boolean).join(' · ');
   // r.cuentas (opcional): recibo abonado a varias cuentas, [{ cuenta, nombreCuenta, monto }].
   const cuenta = r.cuentas?.length > 1
     ? r.cuentas.map((c) => esc(`${textoCuenta(c)}: ${formatMonto(c.monto)}`)).join('<br />')
@@ -362,7 +376,8 @@ function htmlRecibo(r, { logo = '' } = {}) {
 // La app guarda cada recibo como un depósito: un encabezado en erpadmin.alCXC_ENC_DEP (NUM_DEP = número
 // del recibo, RERT_<ruta>_<n>) y una línea por documento en erpadmin.alCXC_DET_DEP con el monto de cada
 // forma de pago (MON_EFE, MON_CHE, MON_TRA, MON_DEP) y REF, un texto con el detalle:
-//   'TRA 778899; DEP 5566; CH 1234 BCO AGRICOLA CTA 5678 15/11/2026 $50.00'
+//   'TRA 778899; T365 4455 $20.00; LNK AB12 $10.00; DEP 5566; CH 1234 BCO AGRICOLA CTA 5678 15/11/2026 $50.00'
+// MON_TRA = transferencia + Transfer 365 (T365) + Link de pago (LNK); estas dos llevan su monto en REF.
 // (REF admite 80 caracteres: con muchos cheques se recorta y lo que falte sale como cheque sin detalle).
 //
 //   enc:   fila de alCXC_ENC_DEP  { NUM_DEP, FEC_DEP, IND_MON, CTA_BCO, NOTAS, ... }
@@ -430,9 +445,31 @@ function formasDeLinea(l) {
     }
     if (totalCheques - detallados > EPS) formas.push({ forma: 'CHEQUE', monto: redondea(totalCheques - detallados) });
   }
-  if (num(l.MON_TRA) > EPS) formas.push({ forma: 'TRANSFERENCIA', monto: num(l.MON_TRA), transaccion: tra });
+  // MON_TRA = transferencia + Transfer 365 + Link de pago. Las dos últimas traen su monto en REF; lo que
+  // quede es la transferencia (si REF se recortó, lo no detallado también queda como transferencia).
+  const totalTra = num(l.MON_TRA);
+  if (totalTra > EPS) {
+    let detallados = 0;
+    for (const e of electronicasDeRef(partes)) {
+      if (detallados + e.monto > totalTra + EPS) break;
+      formas.push(e);
+      detallados += e.monto;
+    }
+    if (totalTra - detallados > EPS) {
+      formas.push({ forma: 'TRANSFERENCIA', monto: redondea(totalTra - detallados), transaccion: tra });
+    }
+  }
   if (num(l.MON_DEP) > EPS) formas.push({ forma: 'DEPOSITO', monto: num(l.MON_DEP), transaccion: dep });
   return formas;
+}
+
+// Transfer 365 ('T365 <ref> $monto') y Link de pago ('LNK <ref> $monto') de las partes de REF.
+function electronicasDeRef(partes) {
+  const forma = { T365: 'TRANSFER365', LNK: 'LINK_PAGO' };
+  return partes
+    .map((x) => /^(T365|LNK) (\S+) \$([\d.]+)$/.exec(x))
+    .filter(Boolean)
+    .map((m) => ({ forma: forma[m[1]], monto: num(m[3]), transaccion: m[2] === '-' ? null : m[2] }));
 }
 
 module.exports = { EMISOR, formatMonto, partesFecha, enteroALetras, montoALetras, filasRecibo, htmlRecibo, reciboDesdeServidor, formasDeLinea };

@@ -129,7 +129,6 @@ const postLogin = async (req, res) => {
     if (!usuario.confirm) return error(res, "Tu cuenta esta pendiente de aprobacion por un administrador");
     if (!usuario.activo) return error(res, "Tu usuario esta desactivado");
 
-    // El supervisor no usa handheld: no se valida ni se vincula la firma.
     let hh = { handheld: null, rutas: [], firma: null };
     if (!esSupervisor) {
       if (!req.body.handheld || !req.body.firma) {
@@ -137,6 +136,13 @@ const postLogin = async (req, res) => {
       }
       hh = await resolverHandheld(req.body.handheld, { firma: req.body.firma, vincular: true });
       if (hh.error) return error(res, hh.error);
+    } else if (req.body.handheld && req.body.firma) {
+      // DEMO (temporal): el supervisor cuya tablet tiene handheld (estaba configurada como vendedor)
+      // la usa para "Ver como vendedor" y sincronizar igual que RUTA. Lo que envia lleva esa handheld y
+      // sus correlativos (se descarta en produccion). Si la handheld no es de este equipo (o no hay),
+      // entra como siempre: sin handheld ni rutas.
+      const conHh = await resolverHandheld(req.body.handheld, { firma: req.body.firma, vincular: true });
+      if (!conHh.error) hh = conHh;
     }
 
     delete usuario.password;

@@ -1780,6 +1780,8 @@ const getSyncHistorialFacturasRuta = async (req, res) => {
 //
 // Respuesta: { result: { cuentas: [{ COD_CIA, COD_BCO, CTA_BCO, NOM_CTA, MONEDA }] } }
 //
+// Cuentas de banco de la empresa (alCXC_CTA_BCO). La de CTA_BCO = 'EFECTIVO' (docs/fr-cuenta-efectivo.sql)
+// es la del efectivo de cada compania: la app manda ahi el efectivo de los recibos sin pedir cuenta.
 const getSyncCuentasBanco = async (req, res) => {
   try {
     const cuentas = await sequelize.query(
@@ -1830,10 +1832,12 @@ const getSyncCuentasBanco = async (req, res) => {
 //
 // Respuesta:
 // { result: { recibos: [{ NUM_DEP, COD_CIA, COD_BCO, CTA_BCO, NOM_CTA, MON_DEP, FEC_DEP, IND_MON,
-//                         NOTAS, DOC_PRO, CONSEC_DEP,
+//                         NOTAS, DOC_PRO, CONSEC_DEP, COMPROBANTE,
 //                         lineas: [{ NUM_DOC, COD_TIP_DC, CLASE_DOCUMENTO, COD_CLT, NOM_CLT, COD_ZON,
 //                                    MON_EFE, MON_CHE, MON_DEP, MON_TRA, REF }] }] } }
 // FEC_DEP como texto 'YYYY-MM-DD HH:MM:SS'; montos como numero (null -> 0); textos sin espacios.
+// COMPROBANTE 'S'/'N': si esa parte (CTA_BCO + NUM_DEP) ya tiene foto/PDF en el servidor
+// (erpadmin.FR_DEPOSITO_COMPROBANTE, ver controllers/fr/depositoComprobante.js).
 // Orden: FEC_DEP y NUM_DEP; lineas por NUM_DOC.
 //
 const getSyncRecibosPendientes = async (req, res) => {
@@ -1848,7 +1852,10 @@ const getSyncRecibosPendientes = async (req, res) => {
                 LTRIM(RTRIM(E.COD_BCO)) AS COD_BCO, LTRIM(RTRIM(E.CTA_BCO)) AS CTA_BCO,
                 LTRIM(RTRIM(C.NOM_CTA)) AS NOM_CTA, ISNULL(E.MON_DEP, 0) AS MON_DEP,
                 CONVERT(varchar(19), E.FEC_DEP, 120) AS FEC_DEP, LTRIM(RTRIM(E.IND_MON)) AS IND_MON,
-                LTRIM(RTRIM(E.NOTAS)) AS NOTAS, ISNULL(LTRIM(RTRIM(E.DOC_PRO)), 'N') AS DOC_PRO, E.CONSEC_DEP
+                LTRIM(RTRIM(E.NOTAS)) AS NOTAS, ISNULL(LTRIM(RTRIM(E.DOC_PRO)), 'N') AS DOC_PRO, E.CONSEC_DEP,
+                CASE WHEN EXISTS (SELECT 1 FROM COAGRO2.erpadmin.FR_DEPOSITO_COMPROBANTE K
+                                   WHERE K.CTA_BCO = E.CTA_BCO AND K.NUM_DEP = E.NUM_DEP)
+                     THEN 'S' ELSE 'N' END AS COMPROBANTE
            FROM COAGRO2.erpadmin.alCXC_ENC_DEP E
            LEFT JOIN COAGRO2.erpadmin.alCXC_CTA_BCO C
              ON C.COD_CIA = E.COD_CIA AND C.COD_BCO = E.COD_BCO AND C.CTA_BCO = E.CTA_BCO
@@ -1936,6 +1943,47 @@ const getSyncRecibosPendientes = async (req, res) => {
 //  - FECHA_INICIO / FECHA_FIN salen como texto 'YYYY-MM-DD' (sin hora ni zona horaria).
 //  - TIPO: 'P' porcentaje (MONTO 0-100) o 'F' monto fijo. Aplica si CANT_MIN <= cantidad <= CANT_MAX.
 //  - La app debe reemplazar toda su tabla con lo recibido (lo borrado en la web ya no viene).
+
+//
+// GET /fr/sync/aprobaciones   (header Authorization: Bearer <token movil>)
+// Estado de aprobacion (desde la web) de los recibos de cobro de ESTA handheld y de las notas de
+// credito de SUS rutas, de los ultimos 60 dias. Solo vienen los aprobados: lo que no venga, sigue
+// pendiente. La app reemplaza su lista de aprobaciones con lo recibido.
+//
+// result: {
+//   recibos:      [{ CONSEC_DEP, NUM_DEP }],
+//   notasCredito: [{ COD_CIA, COD_ZON, NUM_DEV }]
+// }
+// Sale de la columna APROBADO = 'S' de alCXC_ENC_DEP (recibos) y alFAC_ENC_DEV (notas).
+const getSyncAprobaciones = async (req, res) => {
+  try {
+    const handheld = String((req.mobile.handheld && req.mobile.handheld.HANDHELD) || "").trim();
+    const rutas = req.mobile.codigosRuta.length ? req.mobile.codigosRuta : ["--"];
+    const [recibos, notasCredito] = await Promise.all([
+      sequelize.query(
+        `SELECT E.CONSEC_DEP, LTRIM(RTRIM(E.NUM_DEP)) AS NUM_DEP
+           FROM COAGRO2.erpadmin.alCXC_ENC_DEP E
+          WHERE E.APROBADO = 'S' AND E.HandHeld = :handheld
+            AND E.FEC_DEP >= DATEADD(day, -60, CAST(GETDATE() AS date))
+          ORDER BY E.FEC_DEP DESC`,
+        { replacements: { handheld }, type: QueryTypes.SELECT }
+      ),
+      sequelize.query(
+        `SELECT LTRIM(RTRIM(E.COD_CIA)) AS COD_CIA, LTRIM(RTRIM(E.COD_ZON)) AS COD_ZON,
+                LTRIM(RTRIM(E.NUM_DEV)) AS NUM_DEV
+           FROM COAGRO2.erpadmin.alFAC_ENC_DEV E
+          WHERE E.APROBADO = 'S' AND E.COD_ZON IN (:rutas)
+            AND E.FEC_DEV >= DATEADD(day, -60, CAST(GETDATE() AS date))
+          ORDER BY E.FEC_DEV DESC`,
+        { replacements: { rutas }, type: QueryTypes.SELECT }
+      ),
+    ]);
+    res.send({ result: { recibos, notasCredito }, success: true, errors: [] });
+  } catch (error) {
+    console.log(error);
+    res.send({ result: {}, success: false, errors: ["Error al preparar la sincronizacion de aprobaciones"] });
+  }
+};
 
 const getSyncDescuentos = async (req, res) => {
   try {
@@ -2457,6 +2505,7 @@ module.exports = {
   getSyncCondicionesCliente,
   getSyncTipoCliente,
   getSyncDescuentos,
+  getSyncAprobaciones,
   getSyncMetas,
   getSyncRecibosPendientes,
   getSyncCuentasBanco,

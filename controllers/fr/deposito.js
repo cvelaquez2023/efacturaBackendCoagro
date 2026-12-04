@@ -14,11 +14,17 @@
 //   GET /fr/deposito?handheld=&codCia=&codBco=&ctaBco=&indMon=&docPro=&desde=&hasta=&q=&page=&limit=
 //       Lista paginada de encabezados con NOM_CTA, cantidad de lineas y totales por forma de pago.
 //       desde/hasta: YYYY-MM-DD sobre FEC_DEP (ambos inclusive). docPro: S (aplicado) / N (pendiente,
-//       incluye null). q: NUM_DEP o NOTAS parcial.
+//       incluye null). q: NUM_DEP o NOTAS parcial. comprobante: S (con foto/PDF) / N (sin).
+//       Cada fila trae COMPROBANTE 'S'/'N' (verlo: GET /fr/deposito/:consecDep/comprobante).
 //   GET /fr/deposito/documentos?(mismos filtros)&numDoc=&cliente=&ruta=&page=&limit=
 //       Lista paginada por DOCUMENTO pagado (una fila por linea de DET) con su recibo y totales.
 //   GET /fr/deposito/:consecDep
 //       Encabezado + lineas (con cliente, ruta y tipo de documento de cada NUM_DOC).
+//   PUT /fr/deposito/:consecDep/aprobar   body { aprobado: "S" }
+//       Aprueba el recibo desde la web (columna APROBADO de alCXC_ENC_DEP). Idempotente.
+//
+// Encabezados y documentos traen APROBADO 'S'/'N'.
+// No confundir con DOC_PRO (aplicado en el ERP).
 //
 // Fechas como texto 'YYYY-MM-DD HH:MM:SS'; montos null -> 0; textos sin espacios.
 
@@ -29,6 +35,17 @@ const { getPaginacion } = require("../../utils/paginacion");
 const texto = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const FORMATO_FECHA = /^\d{4}-\d{2}-\d{2}$/;
 
+// 'S' si el deposito E tiene foto/PDF de la transferencia (controllers/fr/depositoComprobante.js).
+const TIENE_COMPROBANTE = `CASE WHEN EXISTS (SELECT 1 FROM COAGRO2.erpadmin.FR_DEPOSITO_COMPROBANTE K
+                                  WHERE K.CTA_BCO = E.CTA_BCO AND K.NUM_DEP = E.NUM_DEP)
+                     THEN 'S' ELSE 'N' END`;
+
+// Aprobacion desde la web: columna APROBADO de alCXC_ENC_DEP (docs/fr-aprobacion-doc.sql), null = pendiente.
+// Solo se guarda la marca; APROBADO_POR / FECHA_APROBACION van en null para mantener el formato de la respuesta.
+const CAMPOS_APROBACION = `
+  ISNULL(E.APROBADO, 'N') AS APROBADO,
+  CAST(NULL AS varchar(50)) AS APROBADO_POR, CAST(NULL AS varchar(19)) AS FECHA_APROBACION`;
+
 const SELECT_ENCABEZADO = `
   SELECT E.CONSEC_DEP, LTRIM(RTRIM(E.NUM_DEP)) AS NUM_DEP,
          LTRIM(RTRIM(E.COD_CIA)) AS COD_CIA, LTRIM(RTRIM(E.COD_BCO)) AS COD_BCO,
@@ -38,7 +55,9 @@ const SELECT_ENCABEZADO = `
          ISNULL(LTRIM(RTRIM(E.DOC_PRO)), 'N') AS DOC_PRO, LTRIM(RTRIM(E.HandHeld)) AS HANDHELD,
          ISNULL(T.LINEAS, 0) AS LINEAS,
          ISNULL(T.TOTAL_EFE, 0) AS TOTAL_EFE, ISNULL(T.TOTAL_CHE, 0) AS TOTAL_CHE,
-         ISNULL(T.TOTAL_DEP, 0) AS TOTAL_DEP, ISNULL(T.TOTAL_TRA, 0) AS TOTAL_TRA
+         ISNULL(T.TOTAL_DEP, 0) AS TOTAL_DEP, ISNULL(T.TOTAL_TRA, 0) AS TOTAL_TRA,
+         ${TIENE_COMPROBANTE} AS COMPROBANTE,
+         ${CAMPOS_APROBACION}
     FROM COAGRO2.erpadmin.alCXC_ENC_DEP E
     LEFT JOIN COAGRO2.erpadmin.alCXC_CTA_BCO C
       ON C.COD_CIA = E.COD_CIA AND C.COD_BCO = E.COD_BCO AND C.CTA_BCO = E.CTA_BCO
@@ -97,6 +116,13 @@ const armarFiltros = (query) => {
     if (!["S", "N"].includes(docPro)) return { error: "docPro debe ser S (aplicado) o N (pendiente)" };
     condiciones.push("ISNULL(E.DOC_PRO, 'N') = :docPro");
     replacements.docPro = docPro;
+  }
+
+  const comprobante = texto(query.comprobante).toUpperCase();
+  if (comprobante) {
+    if (!["S", "N"].includes(comprobante)) return { error: "comprobante debe ser S (con) o N (sin)" };
+    condiciones.push(`${TIENE_COMPROBANTE} = :comprobante`);
+    replacements.comprobante = comprobante;
   }
 
   const desde = texto(query.desde);
@@ -239,8 +265,10 @@ const getDocumentosPagados = async (req, res) => {
                 LTRIM(RTRIM(E.CTA_BCO)) AS CTA_BCO, LTRIM(RTRIM(C.NOM_CTA)) AS NOM_CTA,
                 CONVERT(varchar(19), E.FEC_DEP, 120) AS FEC_DEP, LTRIM(RTRIM(E.IND_MON)) AS IND_MON,
                 ISNULL(LTRIM(RTRIM(E.DOC_PRO)), 'N') AS DOC_PRO, LTRIM(RTRIM(E.HandHeld)) AS HANDHELD,
+                ${TIENE_COMPROBANTE} AS COMPROBANTE,
                 ${CAMPOS_LINEA},
-                ISNULL(D.MON_EFE, 0) + ISNULL(D.MON_CHE, 0) + ISNULL(D.MON_DEP, 0) + ISNULL(D.MON_TRA, 0) AS MONTO_PAGADO
+                ISNULL(D.MON_EFE, 0) + ISNULL(D.MON_CHE, 0) + ISNULL(D.MON_DEP, 0) + ISNULL(D.MON_TRA, 0) AS MONTO_PAGADO,
+                ${CAMPOS_APROBACION}
            ${FROM_DOCUMENTOS}
            ${where}
           ORDER BY E.FEC_DEP DESC, E.CONSEC_DEP DESC, D.NUM_DOC
@@ -271,4 +299,34 @@ const getDocumentosPagados = async (req, res) => {
   }
 };
 
-module.exports = { getDepositos, getDeposito, getDocumentosPagados };
+// PUT /fr/deposito/:consecDep/aprobar   body { aprobado: "S" }
+// Aprueba el recibo completo. Idempotente: si ya estaba aprobado, responde success con la aprobacion existente.
+const aprobarDeposito = async (req, res) => {
+  try {
+    const consecDep = texto(req.params.consecDep);
+    if (!/^\d+$/.test(consecDep)) {
+      return res.send({ result: {}, success: false, errors: ["consecDep debe ser un numero"] });
+    }
+    if (texto(req.body && req.body.aprobado).toUpperCase() !== "S") {
+      return res.send({ result: {}, success: false, errors: ['Envie { "aprobado": "S" }'] });
+    }
+    await sequelize.query(
+      `UPDATE COAGRO2.erpadmin.alCXC_ENC_DEP SET APROBADO = 'S'
+        WHERE CONSEC_DEP = :consecDep AND ISNULL(APROBADO, 'N') <> 'S'`,
+      { replacements: { consecDep: Number(consecDep) } }
+    );
+    const [encabezado] = await sequelize.query(`${SELECT_ENCABEZADO} WHERE E.CONSEC_DEP = :consecDep`, {
+      replacements: { consecDep: Number(consecDep) },
+      type: QueryTypes.SELECT,
+    });
+    if (!encabezado) {
+      return res.send({ result: {}, success: false, errors: [`No existe el deposito ${consecDep}`] });
+    }
+    res.send({ result: encabezado, success: true, errors: [] });
+  } catch (error) {
+    console.log(error);
+    res.send({ result: {}, success: false, errors: ["Error al aprobar el deposito"] });
+  }
+};
+
+module.exports = { getDepositos, getDeposito, getDocumentosPagados, aprobarDeposito };

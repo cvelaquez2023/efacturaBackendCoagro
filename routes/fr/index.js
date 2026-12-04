@@ -15,6 +15,7 @@ router.use("/usuarioMovil", require("./usuarioMovil"));
 router.use("/visita", require("./visita"));
 router.use("/efectividadVisita", require("./efectividadVisita"));
 router.use("/reporteVisita", require("./reporteVisita"));
+router.use("/reporte", require("./reporte"));
 router.use("/pedido", require("./pedido"));
 router.use("/notaCredito", require("./notaCredito"));
 router.use("/inventarioCliente", require("./inventarioCliente"));

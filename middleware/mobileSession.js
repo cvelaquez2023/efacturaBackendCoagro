@@ -43,9 +43,22 @@ const mobileSession = async (req, res, next) => {
     }
 
     // Supervisor: sesion sin handheld ni rutas (el rol se toma de la BD, no del token).
+    // DEMO (temporal): si su token trae handheld (tablet configurada como vendedor, ver postLogin) y
+    // sigue siendo de este equipo, lleva sus rutas para sincronizar como RUTA; si no, sin handheld.
     if (esRolSupervisor(usuario.rol)) {
       req.cliente = [usuario];
-      req.mobile = { usuario, handheld: null, rutas: [], codigosRuta: [] };
+      req.mobile = { usuario, handheld: null, rutas: [], codigosRuta: [], tokenSinHandheld: !dataToken.handheld };
+      if (dataToken.handheld) {
+        const hhSup = await resolverHandheld(dataToken.handheld, { firma: dataToken.firma });
+        if (!hhSup.error) {
+          req.mobile = {
+            usuario,
+            handheld: hhSup.handheld,
+            rutas: hhSup.rutas,
+            codigosRuta: hhSup.rutas.map((r) => String(r.RUTA).trim()),
+          };
+        }
+      }
       return next();
     }
 

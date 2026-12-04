@@ -1,6 +1,8 @@
 //
 // Consulta (web) de las notas de credito que envian las handhelds por POST /fr/sync/enviar
-// (notasCredito). Solo lectura: las crea unicamente la app movil.
+// (notasCredito). Las crea unicamente la app movil; la web solo consulta y aprueba
+// (PUT /fr/notaCredito/:cia/:ruta/:notaCredito/aprobar -> columna alFAC_ENC_DEV.APROBADO = 'S').
+// Encabezados traen APROBADO 'S'/'N' (DOC_PRO sigue siendo "aplicado en el ERP").
 //
 // Tablas:
 //   - erpadmin.alFAC_ENC_DEV -> encabezado (PK COD_CIA + COD_ZON + NUM_DEV)
@@ -34,7 +36,10 @@ const COLUMNAS_SELECT = ["NUM_DEV", "COD_CIA", "COD_ZON", "DOC_PRO", ...COLUMNAS
   .join(", ");
 
 const SELECT_ENC = `
-  SELECT ${COLUMNAS_SELECT}, C.NOM_CLT AS CLIENTE_NOMBRE, R.DESCRIPCION AS RUTA_DESCRIPCION
+  SELECT ${COLUMNAS_SELECT}, C.NOM_CLT AS CLIENTE_NOMBRE, R.DESCRIPCION AS RUTA_DESCRIPCION,
+         ISNULL(E.APROBADO, 'N') AS APROBADO,
+         -- La nota solo guarda la marca; quien/cuando van en null para mantener el formato de la respuesta.
+         CAST(NULL AS varchar(50)) AS APROBADO_POR, CAST(NULL AS varchar(19)) AS FECHA_APROBACION
     FROM COAGRO2.erpadmin.alFAC_ENC_DEV E
     OUTER APPLY (SELECT TOP 1 NOM_CLT FROM COAGRO2.erpadmin.cliente WHERE COD_CLT = E.COD_CLT) C
     OUTER APPLY (SELECT TOP 1 DESCRIPCION FROM COAGRO2.erpadmin.RUTA_RT WHERE RUTA = E.COD_ZON) R`;
@@ -159,4 +164,31 @@ const getNotaCredito = async (req, res) => {
   }
 };
 
-module.exports = { getNotasCredito, getNotaCredito };
+// PUT /fr/notaCredito/:cia/:ruta/:notaCredito/aprobar   body { aprobado: "S" }   (idempotente)
+const aprobarNotaCredito = async (req, res) => {
+  try {
+    const { cia, ruta, notaCredito } = req.params;
+    if (String((req.body && req.body.aprobado) || "").trim().toUpperCase() !== "S") {
+      return res.send({ result: {}, success: false, errors: ['Envie { "aprobado": "S" }'] });
+    }
+    const replacements = { cia, ruta, notaCredito };
+    await sequelize.query(
+      `UPDATE COAGRO2.erpadmin.alFAC_ENC_DEV SET APROBADO = 'S'
+        WHERE COD_CIA = :cia AND COD_ZON = :ruta AND NUM_DEV = :notaCredito AND ISNULL(APROBADO, 'N') <> 'S'`,
+      { replacements }
+    );
+    const [encabezado] = await sequelize.query(
+      `${SELECT_ENC} WHERE E.COD_CIA = :cia AND E.COD_ZON = :ruta AND E.NUM_DEV = :notaCredito`,
+      { replacements, type: QueryTypes.SELECT }
+    );
+    if (!encabezado) {
+      return res.send({ result: {}, success: false, errors: ["La nota de credito no existe"] });
+    }
+    res.send({ result: conMotivo(encabezado), success: true, errors: [] });
+  } catch (error) {
+    console.log(error);
+    res.send({ result: {}, success: false, errors: ["Error al aprobar la nota de credito"] });
+  }
+};
+
+module.exports = { getNotasCredito, getNotaCredito, aprobarNotaCredito };
