@@ -61,6 +61,8 @@ router.use("/descuentoNivel", require("./descuentoNivel"));
 router.use("/bonificacionCliart", require("./bonificacionCliart"));
 router.use("/bonificacionNivel", require("./bonificacionNivel"));
 router.use("/promocional", require("./promocional"));
+router.use("/equipo", require("./equipo"));
+router.use("/handheldEstado", require("./handheldEstado"));
 
 
 module.exports = router;

@@ -8,6 +8,19 @@ const {
   articuloErpModel,
 } = require("../../models");
 const { getPaginacion, respuestaPaginada } = require("../../utils/paginacion");
+const { sequelize } = require("../../config/mssql");
+const { advertenciasLiderEquipo } = require("../../utils/equipoMetas");
+
+// Opcion C: aviso (no error) si el lider de la meta no es el del equipo del vendedor en ese mes.
+// Nunca rompe el alta/edicion.
+const avisosEquipo = async (metas) => {
+  try {
+    return await advertenciasLiderEquipo(metas);
+  } catch (error) {
+    console.log("No se pudo comparar las metas con los equipos:", error.message);
+    return [];
+  }
+};
 
 // Traduce los errores de Sequelize/SQL Server a mensajes claros para el cliente.
 const parseErrores = (error, fallback) => {
@@ -203,7 +216,7 @@ const postMetaVentaProducto = async (req, res) => {
       ...campos,
       UsuarioCreacion: usuarioActual(req),
     });
-    res.send({ result: data, success: true });
+    res.send({ result: data, success: true, advertenciasEquipo: await avisosEquipo([campos]) });
   } catch (error) {
     console.log(error);
     res.send({ result: {}, success: false, errors: parseErrores(error, "Error al crear la meta de venta") });
@@ -236,7 +249,13 @@ const putMetaVentaProducto = async (req, res) => {
       },
       { where: { IdMeta: id } }
     );
-    res.send({ result: data, success: true });
+    // Solo se vuelve a comparar si cambio algo que decide el equipo o el lider.
+    const tocaEquipo = ["Anio", "Mes", "IdLider", "Vendedor"].some((k) => cambios[k] !== undefined);
+    res.send({
+      result: data,
+      success: true,
+      advertenciasEquipo: tocaEquipo ? await avisosEquipo([{ ...actual, ...cambios }]) : [],
+    });
   } catch (error) {
     console.log(error);
     res.send({ result: {}, success: false, errors: parseErrores(error, "Error al actualizar la meta de venta") });
@@ -418,7 +437,46 @@ const ventasDiarias = async (req, res) => {
   }
 };
 
+// GET /fr/metaVentaProducto/revisarEquipos?anio=&mes=&vendedor=
+// Revisa las metas YA cargadas contra los equipos (opcion C): un aviso por vendedor + periodo cuyo
+// lider no es el del equipo del vendedor en ese mes (o sin equipo). Sin filtros revisa todo.
+const revisarEquiposMetas = async (req, res) => {
+  try {
+    const condiciones = [];
+    const rep = {};
+    for (const [campo, col, max] of [["anio", "Anio", 2100], ["mes", "Mes", 12]]) {
+      if (vacio(req.query[campo])) continue;
+      const n = Number(req.query[campo]);
+      if (!Number.isInteger(n) || n < 1 || n > max) {
+        return res.send({ result: [], success: false, errors: [`${campo} invalido`] });
+      }
+      condiciones.push(`${col} = :${campo}`);
+      rep[campo] = n;
+    }
+    if (!vacio(req.query.vendedor)) {
+      condiciones.push("Vendedor = :vendedor");
+      rep.vendedor = String(req.query.vendedor).trim().toUpperCase();
+    }
+    const where = condiciones.length ? `WHERE ${condiciones.join(" AND ")}` : "";
+    const metas = await sequelize.query(
+      `SELECT DISTINCT Anio, Mes, IdLider, Vendedor FROM COAGRO2.CINCOH.MetaVentaProducto ${where}`,
+      { replacements: rep, type: QueryTypes.SELECT }
+    );
+    const avisos = await advertenciasLiderEquipo(metas);
+    res.send({
+      result: avisos,
+      success: true,
+      errors: [],
+      resumen: { combinacionesRevisadas: metas.length, avisos: avisos.length },
+    });
+  } catch (error) {
+    console.log(error);
+    res.send({ result: [], success: false, errors: ["Error al revisar las metas contra los equipos"] });
+  }
+};
+
 module.exports = {
+  revisarEquiposMetas,
   ventasDiarias,
   actualizarVentasMetas,
   deletePeriodoMetas,

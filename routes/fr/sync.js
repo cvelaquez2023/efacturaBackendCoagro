@@ -11,6 +11,7 @@ const compression = require("compression");
 const mobileSession = require("../../middleware/mobileSession");
 const checkRol = require("../../middleware/rol");
 const conHandheld = require("../../middleware/conHandheld");
+const registrarSyncHandheld = require("../../middleware/registrarSyncHandheld");
 const {
   getSyncClientes,
   getSyncArticulos,
@@ -53,6 +54,8 @@ router.use(compression());
 // Todos los endpoints de datos: usuarios con rol RUTA. DEMO (temporal): tambien el Supervisor cuya
 // sesion trae handheld ("Ver como vendedor" en su tablet; lo que envia se descarta en produccion).
 router.use(mobileSession, checkRol(["RUTA", "Supervisor"]), conHandheld);
+// Ultima descarga / envio / version de la app por handheld (FR_HANDHELD_ESTADO, Ruteo Supervisor).
+router.use(registrarSyncHandheld);
 
 router.get("/clientes", getSyncClientes);
 router.get("/articulos", getSyncArticulos);
