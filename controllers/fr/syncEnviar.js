@@ -677,7 +677,7 @@ const esMonto = (v) => v !== "" && v !== null && v !== undefined && Number.isFin
 //      de precio tambien "consume" las unidades del CCF, como lo hace la app.
 //  - Cada linea: cantidad > 0 y MON_PRC_MX <= PRE_UNI del CCF (+0.01).
 //  - Notas POR MONTO (COD_MODIFICACION 02 rebaja, 03 correccion, 99 otro; cambio pedido por la app,
-//    nov 2026): no llevan articulos del CCF sino UNA linea base COD_ART '0000' (IND_DEV 'P', ART_BON '0',
+//    nov 2026): no llevan articulos del CCF sino UNA linea base COD_ART '00000' (IND_DEV 'P', ART_BON '0',
 //    CNT_MAX 1, CNT_MIN 0). No se revisan articulo, cantidad ni precio; en su lugar:
 //      MON_SIV + MON_IMP_VT + MON_IMP_CS de esta nota <= MON_FAC del CCF (incluye IVA; solo lineas
 //      vendidas, sin bonificaciones) - el mismo total de las OTRAS notas de ese CCF (cualquier handheld,
@@ -687,7 +687,10 @@ const esMonto = (v) => v !== "" && v !== null && v !== undefined && Number.isFin
 const PREFIJO_CCF = "DTE-03-";
 const MOTIVOS_POR_MONTO = ["02", "03", "99"];
 // Linea base de las notas por monto. No existe en ARTICULO (ni erpadmin ni CINCOH): se acepta solo aqui.
-const ARTICULO_BASE_NC = "0000";
+// La app (migracion v39) la manda como '00000' (misma longitud que los demas articulos); se sigue
+// aceptando '0000' por equipos con una version anterior de la app.
+const ARTICULO_BASE_NC = "00000";
+const CODIGOS_BASE_NC = new Set([ARTICULO_BASE_NC, "0000"]);
 const TOLERANCIA_MONTO_NC = 0.01;
 const totalNc = (e) => (Number(e.MON_SIV) || 0) + (Number(e.MON_IMP_VT) || 0) + (Number(e.MON_IMP_CS) || 0);
 const centavos = (n) => (Math.round(n * 100) / 100).toFixed(2);
@@ -839,7 +842,7 @@ const procesarNotaCredito = async (contexto, n) => {
   if (texto(enc.NCFMODIFICADO) && texto(enc.NCFMODIFICADO) !== NUM_REF) {
     return falla(`NCFMODIFICADO (${texto(enc.NCFMODIFICADO)}) debe ser igual a NUM_REF (${NUM_REF})`);
   }
-  // 02/03/99: una sola linea base '0000' (ver validarContraCcf).
+  // 02/03/99: una sola linea base '00000' (o '0000' de apps viejas; ver validarContraCcf).
   const porMonto = MOTIVOS_POR_MONTO.includes(motivo);
   const total = totalNc(enc);
   if (porMonto) {
@@ -857,7 +860,7 @@ const procesarNotaCredito = async (contexto, n) => {
     const linea = l || {};
     const COD_ART = texto(linea.COD_ART);
     if (!COD_ART) return falla("Cada linea debe traer COD_ART");
-    if (COD_ART === ARTICULO_BASE_NC) {
+    if (CODIGOS_BASE_NC.has(COD_ART)) {
       if (!porMonto) {
         return falla(`El articulo ${ARTICULO_BASE_NC} solo se usa en notas por monto (${MOTIVOS_POR_MONTO.join(", ")})`);
       }
