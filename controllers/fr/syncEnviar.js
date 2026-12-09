@@ -594,6 +594,29 @@ const revisarDescuento = (contexto, p, NUM_PED) => {
   return salida;
 };
 
+// Largos de las columnas de texto de erpadmin.alFAC_ENC_PED (INFORMATION_SCHEMA, dic 2026).
+const LARGOS_ENC_PED = {
+  COD_CIA: 10, NUM_PED: 50, COD_ZON: 4, COD_CLT: 20, OBS_PED: 60, ESTADO: 1, COD_CND: 4, COD_BOD: 4,
+  COD_PAIS: 4, CLASE: 1, DIR_ENT: 8, DESCUENTO_CASCADA: 1, IMPRESO: 1, CONSIGNACION: 1, NIVEL_PRECIO: 12,
+  MONEDA: 1, COD_GEO1: 12, COD_GEO2: 12, ACTIVIDAD_COMERCIAL: 10, SUBTIPO_DOC: 25,
+};
+// La app toma ACTIVIDAD_COMERCIAL de CLIENTE_CIA.CODIGO (NRC) y con el define el subtipo: con NRC '4'
+// (credito fiscal), sin NRC consumidor final. Si el CODIGO del ERP traia basura (dic 2026: cliente 01411
+// con 'No definido', 11 > varchar(10)) el pedido queda en el equipo sin poder enviarse ni cargar datos.
+// Si el valor no cabe se toma el CODIGO actual de CLIENTE_CIA (ya corregido) y, sin NRC, el subtipo de
+// credito fiscal pasa a '5' (consumidor final), como hace la app (documentoDelCliente).
+const corregirActividadComercial = async (enc) => {
+  if (texto(enc.ACTIVIDAD_COMERCIAL).length <= LARGOS_ENC_PED.ACTIVIDAD_COMERCIAL) return;
+  const [cc] = await sequelize.query(
+    `SELECT TOP 1 LTRIM(RTRIM(CODIGO)) AS CODIGO FROM COAGRO2.erpadmin.CLIENTE_CIA WHERE COD_CLT = :COD_CLT`,
+    { replacements: { COD_CLT: texto(enc.COD_CLT) }, type: QueryTypes.SELECT }
+  );
+  const codigo = texto(cc && cc.CODIGO);
+  if (codigo.length > LARGOS_ENC_PED.ACTIVIDAD_COMERCIAL) return; // sigue mal en el ERP: lo reporta excedeLargo
+  enc.ACTIVIDAD_COMERCIAL = codigo || null;
+  if (!codigo && texto(enc.SUBTIPO_DOC) === "4") enc.SUBTIPO_DOC = "5";
+};
+
 const procesarPedido = async (contexto, p) => {
   const enc = (p && p.encabezado) || {};
   const lineas = Array.isArray(p && p.lineas) ? p.lineas : [];
@@ -616,6 +639,10 @@ const procesarPedido = async (contexto, p) => {
   if (sinArticulo) return { ...salida, ok: false, error: `Articulo ${texto(sinArticulo.COD_ART)} no existe` };
 
   try {
+    await corregirActividadComercial(enc);
+    const largo = excedeLargo(LARGOS_ENC_PED, enc);
+    if (largo) return { ...salida, ok: false, error: largo };
+
     let duplicado = false;
     let conflicto = null;
     let rechazo = null;
