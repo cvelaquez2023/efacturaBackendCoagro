@@ -68,8 +68,10 @@ const pedidoConBonificacion = (p) => lineasDe(p).some(esBonificada);
 
 /**
  * @param {Array<{ encabezado, lineas }>} pedidos  los del envio
- * @returns {Promise<Map<object, Map<string, number>>>} pedido -> (COD_ART regalado en mayusculas ->
- *          cantidad permitida). Solo trae los pedidos con alguna linea bonificada.
+ * @returns {Promise<Map<object, { permitido, regalado, porPromocion }>>} pedido -> permitido/regalado
+ *          (COD_ART regalado en mayusculas -> cantidad) y porPromocion (COD_ART regalado ->
+ *          [{ promocionId, cantidad }], en orden; para registrar que promocion dio el regalo, Fase 3).
+ *          Solo trae los pedidos con alguna linea bonificada.
  */
 const calcularBonificacionesPermitidas = async (pedidos) => {
   const resultado = new Map();
@@ -137,6 +139,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
       vendido.set(k, (vendido.get(k) || 0) + cantidadLinea(l, articuloDe.get(k)));
     }
     const permitido = new Map();
+    const porPromocion = new Map();
     for (const [codArt, cantidad] of vendido) {
       if (!(cantidad > 0)) continue;
       const art = articuloDe.get(codArt) || { COD_ART: codArt };
@@ -154,6 +157,8 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
         for (const a of b.articulos) {
           const k = norm(a.articulo);
           permitido.set(k, (permitido.get(k) || 0) + (Number(a.cantidad) || 0));
+          if (!porPromocion.has(k)) porPromocion.set(k, []);
+          porPromocion.get(k).push({ promocionId: b.promocionId, cantidad: Number(a.cantidad) || 0 });
         }
       }
     }
@@ -164,7 +169,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
       const k = norm(l.COD_ART);
       regalado.set(k, (regalado.get(k) || 0) + cantidadLinea(l, articuloDe.get(k)));
     }
-    resultado.set(p, { permitido, regalado });
+    resultado.set(p, { permitido, regalado, porPromocion });
   }
   return resultado;
 };

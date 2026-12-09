@@ -46,6 +46,13 @@
 //   0.01 -> tope = maxDesc. Si no, se valida con el tope normal (la app manda la lista cuando no gana
 //   el especial). El precio (MON_PRC_MX = lista o especial) lo revisa syncEnviar.js.
 //
+// Origen (Fase 3, efectividad de promociones; no cambia ningun calculo): cada linea devuelve `origen` =
+// la fuente que da su tope: { TIPO: 'PROMOCION'|'CONDICION'|'DESCUENTO_CLIART'|'CLIENTE', ID } (ID de
+// FR_PROMOCION / FR_CONDICION_CLIENTE; null en DESCUENTO_CLIART y CLIENTE = CLIENTE_CIA.DESCUENTO). Con
+// empate gana la primera en el orden de calculo (condiciones, DESCUENTO_CLIART, promociones). Si la linea
+// va al precio especial: origen = la condicion del mayor DESCUENTO_MAX (o la del especial si no hay %) y
+// origenEspecial = la condicion del precio especial. null si no hay tope.
+//
 // Las consultas van en lote para todas las lineas recibidas (no una por linea).
 
 const { QueryTypes } = require("sequelize");
@@ -292,8 +299,14 @@ const calcularTopesDescuento = async (lineas) => {
     let especial = null;
     let maxDesc = 0;
     let topeNormal = null;
-    const subir = (porc) => {
-      if (porc > 0 && (topeNormal === null || porc > topeNormal)) topeNormal = porc;
+    let origenNormal = null;
+    let origenMax = null;
+    let origenEspecial = null;
+    const subir = (porc, origen) => {
+      if (porc > 0 && (topeNormal === null || porc > topeNormal)) {
+        topeNormal = porc;
+        origenNormal = origen;
+      }
     };
 
     if (cantidad > 0) {
@@ -305,20 +318,26 @@ const calcularTopesDescuento = async (lineas) => {
         const pe = numero(c.PRECIO_ESPECIAL);
         const dm = numero(c.DESCUENTO_MAX);
         if (norm(c.ALCANCE) === "A" && pe >= 0 && lista > 0 && round2(pe) < round2(lista)) {
-          if (especial === null || round2(pe) < especial) especial = round2(pe);
+          if (especial === null || round2(pe) < especial) {
+            especial = round2(pe);
+            origenEspecial = { TIPO: "CONDICION", ID: c.ID };
+          }
         }
         if (dm > 0) {
+          if (recortar(dm) > maxDesc) origenMax = { TIPO: "CONDICION", ID: c.ID };
           maxDesc = Math.max(maxDesc, recortar(dm));
-          subir(recortar(dm));
+          subir(recortar(dm), { TIPO: "CONDICION", ID: c.ID });
         }
         // Precio especial (cualquier alcance) como % sobre la lista: round4, solo si baja la lista.
-        if (pe >= 0 && lista > 0 && round2(pe) < round2(lista)) subir(recortar(round4((1 - round2(pe) / lista) * 100)));
+        if (pe >= 0 && lista > 0 && round2(pe) < round2(lista)) {
+          subir(recortar(round4((1 - round2(pe) / lista) * 100)), { TIPO: "CONDICION", ID: c.ID });
+        }
       }
       // A) Descuento del cliente por articulo.
       for (const d of descuentosDe.get(`${cliente}|${codArt}`) || []) {
         if (d.FECHA_INICIO > fecha || d.FECHA_FIN < fecha) continue;
         if (cantidad < d.CANT_MIN || cantidad > d.CANT_MAX) continue;
-        subir(d.MONTO);
+        subir(d.MONTO, { TIPO: "DESCUENTO_CLIART", ID: null });
       }
       // B) Promociones dirigidas al cliente (T, C, R, K).
       const tipoCli = tipoDe.get(cliente) || "";
@@ -327,7 +346,7 @@ const calcularTopesDescuento = async (lineas) => {
         for (const prod of productosDe.get(p.ID) || []) {
           if (!productoIncluye(prod, art)) continue;
           const porc = porcentajeProductoPromocion(norm(p.TIPO), prod, cantidad, lista);
-          if (porc !== null) subir(porc);
+          if (porc !== null) subir(porc, { TIPO: "PROMOCION", ID: p.ID });
         }
       }
     }
@@ -349,6 +368,14 @@ const calcularTopesDescuento = async (lineas) => {
       especial: lineaEspecial,
       precioEspecial: especial,
       maxDesc,
+      origen: lineaEspecial
+        ? origenMax || origenEspecial
+        : topeNormal !== null
+          ? origenNormal
+          : Number.isFinite(general) && general > 0
+            ? { TIPO: "CLIENTE", ID: null }
+            : null,
+      origenEspecial: lineaEspecial ? origenEspecial : null,
     };
   });
 };

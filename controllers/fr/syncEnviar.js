@@ -142,10 +142,27 @@
 //    Activarla cuando todas las handhelds tengan la version que limita el % y ya hayan enviado sus
 //    pedidos pendientes: la app vieja dejaba escribir cualquier %, y esos pedidos quedarian
 //    rechazados sin poder corregirse desde la app.
+//  - Fase 1b (Ruteo Supervisor) - descuento sobre el tope PENDIENTE DE APROBACION: con
+//    FR_DESCUENTO_APROBACION (default S; N la apaga) y la tabla FR_PEDIDO_PENDIENTE creada
+//    (docs/fr-pedido-pendiente.sql), una linea cuyo UNICO problema es pasar el tope ya no rechaza: el
+//    documento NO entra a alFAC_ENC_PED; se guarda tal cual en FR_PEDIDO_PENDIENTE (+ _LINEA con la foto
+//    del tope) y responde ok: true, pendienteAprobacion: true, estadoAprobacion 'P', idAprobacion y
+//    lineasSobreTope. Al aprobarlo (supervisor o web) se inserta con insertarPedido y CargaAlERP lo toma;
+//    rechazado ('N') nunca entra. Con FR_VALIDAR_DESCUENTO apagada solo se mira el tope (precio y monto
+//    no); con ella encendida, precio/porcentaje/monto siguen rechazando. Un reenvio de un pendiente
+//    responde duplicado con su estadoAprobacion. La aprobacion del vendedor de una cotizacion pendiente
+//    se guarda en el pendiente (TIP_DOC 'F'): al aprobar el descuento entra directo como pedido; si ya
+//    fue rechazada responde ok: false, rechazado: true.
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const { calcularTopesDescuento } = require("../../utils/topeDescuento");
+const {
+  aprobacionDescuentoActiva,
+  buscarPendiente,
+  guardarPendiente,
+  TABLA: TABLA_PENDIENTE,
+} = require("../../utils/pedidoPendiente");
 const { guardarUbicacion } = require("../../utils/ubicacionCliente");
 const {
   calcularBonificacionesPermitidas,
@@ -411,24 +428,24 @@ const hoyServidor = () => {
 // edicion (= dia de HOR_FIN, o de HOR_INI si no se edito), que no siempre es FEC_PED: un pedido editado
 // conserva su FEC_PED y una cotizacion aprobada sin enviar llega con FEC_PED = dia de aprobacion (la
 // aprobacion no toca HOR_INI/HOR_FIN).
-const fechasDeValidacion = (enc) => {
+const fechasDeValidacion = (enc, conHoy = true) => {
   const fechas = [enc.FEC_PED, enc.HOR_INI, enc.HOR_FIN]
     .map((v) => texto(v).slice(0, 10))
     .filter((v) => /^\d{4}-\d{2}-\d{2}$/.test(v));
-  return [...new Set([...fechas, hoyServidor()])];
+  return [...new Set(conHoy ? [...fechas, hoyServidor()] : fechas)];
 };
 
 // Precio y tope de todas las lineas del envio en una sola pasada: Map pedido -> por linea, la lista de
 // calculos [{ fecha, tope, cantidad, precioLinea, precioLista, especial, precioEspecial, maxDesc }], uno
 // por cada fecha de fechasDeValidacion (el primero es FEC_PED). Una linea se acepta si cumple con
-// cualquiera.
-const topesDePedidos = async (pedidos) => {
+// cualquiera. conHoy: false = sin la fecha de hoy (reportes de pedidos ya guardados).
+const topesDePedidos = async (pedidos, { conHoy = true } = {}) => {
   const filas = [];
   const dueno = [];
   for (const p of pedidos) {
     const enc = (p && p.encabezado) || {};
     const lineas = Array.isArray(p && p.lineas) ? p.lineas : [];
-    const fechas = fechasDeValidacion(enc);
+    const fechas = fechasDeValidacion(enc, conHoy);
     // El tope depende de la cantidad (CANT_MIN/CANT_MAX de DESCUENTO_CLIART, CANTIDAD_MIN de la
     // promocion) y se mide con el TOTAL vendido del articulo en el pedido, no por linea: la app parte
     // una compra en varias lineas (7 + 1) para los bonificados y todas llevan el % calculado con 8.
@@ -443,7 +460,7 @@ const topesDePedidos = async (pedidos) => {
       totalArticulo.set(k, t);
     }
     for (const l of lineas) {
-      // Las bonificadas se agregan solo para mantener el orden por indice (errorDescuento las salta).
+      // Las bonificadas se agregan solo para mantener el orden por indice (revisarDescuento las salta).
       const total = l && !esBonificada(l) ? totalArticulo.get(texto(l.COD_ART)) : null;
       const fila = {
         COD_CIA: enc.COD_CIA, COD_ZON: enc.COD_ZON, COD_CLT: enc.COD_CLT,
@@ -473,60 +490,108 @@ const topesDePedidos = async (pedidos) => {
   return porPedido;
 };
 
-// Error de UNA linea vendida con un calculo de precio/tope `t`; null si cumple.
-const errorLineaDescuento = (l, t, NUM_PED) => {
+// Fallas de UNA linea vendida con un calculo de precio/tope `t`, en orden: precio, porcentaje invalido,
+// tope, monto. [] si cumple. Cada falla: { tipo: 'precio'|'porcentaje'|'tope'|'monto', mensaje }.
+const fallasLineaDescuento = (l, t, NUM_PED) => {
   const codArt = texto(l.COD_ART);
   const tope = t ? t.tope : 0;
+  const fallas = [];
   // Precio: la lista o el precio especial del cliente (si el articulo no tiene lista, no se revisa).
   if (t && t.precioLista !== null) {
     const precio = Number(l.MON_PRC_MX);
     const cerca = (v) => v !== null && Number.isFinite(precio) && Math.abs(precio - v) <= TOLERANCIA_DESCUENTO;
     if (!cerca(t.precioLista) && !cerca(t.precioEspecial)) {
-      return `Pedido ${NUM_PED}: el precio de ${codArt} (${texto(l.MON_PRC_MX)}) no corresponde a la lista ni a un precio especial del cliente`;
+      fallas.push({
+        tipo: "precio",
+        mensaje: `Pedido ${NUM_PED}: el precio de ${codArt} (${texto(l.MON_PRC_MX)}) no corresponde a la lista ni a un precio especial del cliente`,
+      });
     }
   }
   const vacio = l.POR_DSC_AP === undefined || l.POR_DSC_AP === null || l.POR_DSC_AP === "";
   const porc = vacio ? 0 : Number(l.POR_DSC_AP);
   if (!Number.isFinite(porc) || porc < 0) {
-    return `Pedido ${NUM_PED}: el descuento de ${codArt} (${texto(l.POR_DSC_AP)}) no es un porcentaje valido`;
+    fallas.push({
+      tipo: "porcentaje",
+      mensaje: `Pedido ${NUM_PED}: el descuento de ${codArt} (${texto(l.POR_DSC_AP)}) no es un porcentaje valido`,
+    });
+    return fallas;
   }
   if (porc > tope + TOLERANCIA_DESCUENTO) {
-    return `Pedido ${NUM_PED}: el descuento de ${codArt} (${formatoPorc(porc)}%) supera el permitido (${formatoPorc(tope)}%)`;
+    fallas.push({
+      tipo: "tope",
+      mensaje: `Pedido ${NUM_PED}: el descuento de ${codArt} (${formatoPorc(porc)}%) supera el permitido (${formatoPorc(tope)}%)`,
+    });
   }
   const total = Number(l.MON_TOT) || 0;
   const monto = Number(l.MON_DSC) || 0;
   const esperado = (total * porc) / 100;
   if (Math.abs(monto - esperado) > TOLERANCIA_DESCUENTO) {
-    return (
-      `Pedido ${NUM_PED}: el monto de descuento de ${codArt} (${monto}) no corresponde al ` +
-      `${formatoPorc(porc)}% de ${total} (${Math.round(esperado * 100) / 100})`
-    );
+    fallas.push({
+      tipo: "monto",
+      mensaje:
+        `Pedido ${NUM_PED}: el monto de descuento de ${codArt} (${monto}) no corresponde al ` +
+        `${formatoPorc(porc)}% de ${total} (${Math.round(esperado * 100) / 100})`,
+    });
   }
-  return null;
+  return fallas;
 };
 
-// Mensaje de la primera linea que no cumple; null si todas cumplen (o la validacion esta apagada).
+// Revisa el descuento de todas las lineas vendidas. Devuelve { rechazo, sobreTope }:
+//  - rechazo: mensaje de la primera linea que no cumple (null si todas cumplen).
+//  - sobreTope: lineas cuyo UNICO problema es pasar el tope (solo con aprobacion de descuentos activa);
+//    el pedido queda pendiente de aprobacion en vez de rechazarse.
+// Que se revisa segun las banderas (contexto.modoDescuento):
+//  - validar (FR_VALIDAR_DESCUENTO=S): precio, porcentaje, tope y monto. Sin aprobacion, el tope rechaza
+//    igual que antes de la Fase 1b.
+//  - solo aprobacion (FR_VALIDAR_DESCUENTO apagada): solo el tope (la app vieja manda precios/montos que
+//    no se validan); nunca rechaza.
 // Cada linea se revisa con las fechas de fechasDeValidacion, en orden; basta con una. Si fallan todas,
-// el mensaje es el de FEC_PED, salvo que ahi falle el precio y con otra fecha no.
-const errorDescuento = (contexto, p, NUM_PED) => {
-  if (!contexto.topesDescuento) return null;
+// el mensaje es el de FEC_PED, salvo que ahi falle el precio y con otra fecha no. Sobre el tope se toma
+// la fecha con el tope MAS alto (el exceso mas chico).
+const revisarDescuento = (contexto, p, NUM_PED) => {
+  const salida = { rechazo: null, sobreTope: [] };
+  const { validar, aprobacion } = contexto.modoDescuento || {};
+  // Sin validar ni aprobacion no se revisa nada.
+  if (!contexto.topesDescuento || (!validar && !aprobacion)) return salida;
   const topes = contexto.topesDescuento.get(p) || [];
   for (const [i, l] of p.lineas.entries()) {
     // La bonificada no lleva descuento (su MON_DSC/POR_DSC_AP en 0 lo revisa errorLineasBonificadas).
     if (esBonificada(l)) continue;
     const calculos = topes[i] && topes[i].length ? topes[i] : [null];
-    const errores = [];
-    for (const t of calculos) {
-      const e = errorLineaDescuento(l, t, NUM_PED);
-      if (!e) break;
-      errores.push(e);
+    const revisiones = calculos.map((t) => {
+      const todas = fallasLineaDescuento(l, t, NUM_PED);
+      return { t, fallas: validar ? todas : todas.filter((f) => f.tipo === "tope") };
+    });
+    if (revisiones.some((r) => !r.fallas.length)) continue; // paso con alguna fecha
+
+    if (aprobacion) {
+      const soloTope = revisiones.filter((r) => r.fallas.every((f) => f.tipo === "tope"));
+      if (soloTope.length) {
+        const mejor = soloTope.reduce((a, b) => ((b.t ? b.t.tope : 0) > (a.t ? a.t.tope : 0) ? b : a));
+        const tope = mejor.t ? mejor.t.tope : 0;
+        const porc = Number(l.POR_DSC_AP) || 0;
+        const total = Number(l.MON_TOT) || 0;
+        salida.sobreTope.push({
+          LINEA: i + 1,
+          NUM_LN: Number.isInteger(Number(l.NUM_LN)) && texto(l.NUM_LN) !== "" ? Number(l.NUM_LN) : null,
+          COD_ART: texto(l.COD_ART),
+          POR_DSC_AP: porc,
+          TOPE: tope,
+          MON_TOT: total,
+          EXCESO_MONTO: Math.round(((total * (porc - tope)) / 100) * 100) / 100,
+          PRECIO_ESPECIAL: mejor.t && mejor.t.especial ? "S" : "N",
+        });
+        continue;
+      }
     }
-    if (errores.length < calculos.length) continue; // paso con alguna fecha
     // Fallan todas: el de FEC_PED, salvo que ahi falle el precio y con otra fecha no.
+    const errores = revisiones.map((r) => r.fallas[0].mensaje);
     const dePrecio = (e) => e.includes("no corresponde a la lista");
-    return dePrecio(errores[0]) ? errores.find((e) => !dePrecio(e)) || errores[0] : errores[0];
+    salida.rechazo = dePrecio(errores[0]) ? errores.find((e) => !dePrecio(e)) || errores[0] : errores[0];
+    salida.sobreTope = [];
+    return salida;
   }
-  return null;
+  return salida;
 };
 
 const procesarPedido = async (contexto, p) => {
@@ -554,14 +619,10 @@ const procesarPedido = async (contexto, p) => {
     let duplicado = false;
     let conflicto = null;
     let rechazo = null;
+    let pendiente = null; // { estado, ID, lineasSobreTope } si queda (o ya estaba) en FR_PEDIDO_PENDIENTE
     await sequelize.transaction(async (transaction) => {
       // Las lineas se unen solo por COD_CIA + NUM_PED: el numero no puede estar en otra ruta.
-      const [existe] = await sequelize.query(
-        `SELECT TOP 1 COD_ZON, COD_CLT, CONVERT(varchar(19), HOR_INI, 120) AS HOR_INI
-           FROM COAGRO2.erpadmin.alFAC_ENC_PED WITH (UPDLOCK)
-          WHERE COD_CIA = :COD_CIA AND NUM_PED = :NUM_PED`,
-        { replacements: { COD_CIA, NUM_PED }, type: QueryTypes.SELECT, transaction }
-      );
+      const existe = await buscarPedidoErp(COD_CIA, NUM_PED, transaction);
       if (existe && texto(existe.COD_ZON) !== COD_ZON) {
         conflicto = `El pedido ${NUM_PED} ya existe en la ruta ${texto(existe.COD_ZON)}`;
         return;
@@ -569,43 +630,204 @@ const procesarPedido = async (contexto, p) => {
 
       if (existe) {
         // Mismo cliente y misma hora de inicio = reenvio; si no, otro documento uso el mismo numero.
-        if (texto(existe.COD_CLT) === texto(enc.COD_CLT) && texto(existe.HOR_INI) === texto(enc.HOR_INI)) {
+        if (esReenvio(existe, enc)) {
           duplicado = true;
         } else {
           conflicto =
             `El número ${NUM_PED} ya lo usa otro documento ` +
             `(cliente ${texto(existe.COD_CLT)}, ${texto(existe.HOR_INI)})`;
         }
-      } else {
-        // Solo al insertar: un reenvio de lo ya guardado sigue siendo duplicado.
-        rechazo =
-          errorDescuento(contexto, p, NUM_PED) ||
-          errorLineasBonificadas(p, NUM_PED) ||
-          errorBonificacion(contexto.bonificaciones && contexto.bonificaciones.get(p), NUM_PED);
-        if (rechazo) return;
-        await insertar(
-          "alFAC_ENC_PED",
-          { ...tomarColumnas(enc, COLUMNAS_ENC), COD_CIA, COD_ZON, NUM_PED, TIP_DOC },
-          FECHAS_ENC,
+        return;
+      }
+
+      // Fase 1b: el numero puede estar esperando aprobacion de descuento (aun no entra a alFAC_ENC_PED).
+      const enEspera = await buscarPendiente(COD_CIA, NUM_PED, transaction);
+      if (enEspera) {
+        if (texto(enEspera.COD_ZON) !== COD_ZON) {
+          conflicto = `El pedido ${NUM_PED} ya existe en la ruta ${texto(enEspera.COD_ZON)}`;
+        } else if (esReenvio(enEspera, enc)) {
+          duplicado = true;
+          pendiente = { ID: enEspera.ID, estado: texto(enEspera.ESTADO) };
+        } else {
+          conflicto =
+            `El número ${NUM_PED} ya lo usa otro documento ` +
+            `(cliente ${texto(enEspera.COD_CLT)}, ${texto(enEspera.HOR_INI)})`;
+        }
+        return;
+      }
+
+      // Solo al insertar: un reenvio de lo ya guardado sigue siendo duplicado.
+      const descuento = revisarDescuento(contexto, p, NUM_PED);
+      rechazo =
+        descuento.rechazo ||
+        errorLineasBonificadas(p, NUM_PED) ||
+        errorBonificacion(contexto.bonificaciones && contexto.bonificaciones.get(p), NUM_PED);
+      if (rechazo) return;
+
+      const llave = { COD_CIA, COD_ZON, NUM_PED, TIP_DOC };
+      if (descuento.sobreTope.length) {
+        const ID = await guardarPendiente(
+          { enc, lineas, llave, handheld: contexto.handheld, sobreTope: descuento.sobreTope },
           transaction
         );
-        for (const l of lineas) {
-          await insertar(
-            "alFAC_DET_PED",
-            { ...tomarColumnas(l, COLUMNAS_DET), COD_CIA, NUM_PED, TIP_DOC },
-            [],
-            transaction
-          );
-        }
+        pendiente = { ID, estado: "P", lineasSobreTope: descuento.sobreTope };
+        return;
       }
+      await insertarPedido(enc, lineas, llave, transaction);
     });
     if (conflicto) return { ...salida, ok: false, conflicto: true, error: conflicto };
     if (rechazo) return { ...salida, ok: false, error: rechazo };
-    return { ...salida, ok: true, duplicado };
+    const r = { ...salida, ok: true, duplicado };
+    if (pendiente) {
+      r.pendienteAprobacion = pendiente.estado === "P";
+      r.estadoAprobacion = pendiente.estado; // P pendiente, S aprobado, N rechazado
+      r.idAprobacion = pendiente.ID;
+      if (pendiente.lineasSobreTope) {
+        r.lineasSobreTope = pendiente.lineasSobreTope.map((l) => ({
+          COD_ART: l.COD_ART, NUM_LN: l.NUM_LN, POR_DSC_AP: l.POR_DSC_AP, TOPE: l.TOPE, EXCESO_MONTO: l.EXCESO_MONTO,
+        }));
+      }
+    }
+    return r;
   } catch (e) {
     console.log(e);
     return { ...salida, ok: false, error: mensajeError(e) };
   }
+};
+
+// Origen de cada descuento y regalo de un pedido (Fase 3, efectividad de promociones; lo usa
+// controllers/fr/supervisorPromociones.js al vuelo, no se guarda). contexto = { topesDescuento,
+// bonificaciones, factorVenta } como en postSyncEnviar.
+//  - 'D': linea vendida con POR_DSC_AP > 0 o a precio especial. Origen = la fuente de su tope
+//    (utils/topeDescuento.js -> origen). De los calculos por fecha (fechasDeValidacion) se toma el primero
+//    con el que la linea cumple el tope; si ninguno, el de tope mas alto (SOBRE_TOPE 'S').
+//  - 'B': linea regalada repartida entre las promociones que la permiten (bonificacionFr -> porPromocion),
+//    en orden; lo que ninguna cubre va como SIN_ORIGEN.
+const filasPromocion = (contexto, p, { COD_CIA, COD_ZON, NUM_PED }) => {
+  const enc = p.encabezado || {};
+  const lineas = Array.isArray(p.lineas) ? p.lineas : [];
+  const fecha = FECHA_REGEX.test(texto(enc.FEC_PED)) ? texto(enc.FEC_PED) : null;
+  const base = { COD_CIA, NUM_PED, COD_ZON, COD_CLT: texto(enc.COD_CLT), FEC_PED: fecha };
+  const topes = (contexto.topesDescuento && contexto.topesDescuento.get(p)) || [];
+  const bonif = contexto.bonificaciones && contexto.bonificaciones.get(p);
+  const restante = new Map(); // COD_ART -> [{ promocionId, cantidad }] por consumir
+  if (bonif && bonif.porPromocion) {
+    for (const [k, lista] of bonif.porPromocion) restante.set(k, lista.map((x) => ({ ...x })));
+  }
+  const cantidadDe = (l) => {
+    const factor = contexto.factorVenta.get(texto(l.COD_ART)) || 0;
+    return (Number(l.CNT_MAX) || 0) + (factor > 1 ? (Number(l.CNT_MIN) || 0) / factor : 0);
+  };
+  const numLn = (l) => (texto(l.NUM_LN) !== "" && Number.isInteger(Number(l.NUM_LN)) ? Number(l.NUM_LN) : null);
+  const filas = [];
+  lineas.forEach((l, i) => {
+    if (!l) return;
+    const comun = { ...base, LINEA: i + 1, NUM_LN: numLn(l), COD_ART: texto(l.COD_ART), CANTIDAD: cantidadDe(l) };
+    if (esBonificada(l)) {
+      let falta = comun.CANTIDAD;
+      for (const x of restante.get(texto(l.COD_ART).toUpperCase()) || []) {
+        if (falta <= 0.0001) break;
+        const toma = Math.min(falta, x.cantidad);
+        if (toma <= 0) continue;
+        filas.push({ ...comun, CLASE: "B", CANTIDAD: toma, TIPO_ORIGEN: "PROMOCION", ORIGEN_ID: x.promocionId });
+        x.cantidad -= toma;
+        falta -= toma;
+      }
+      if (falta > 0.0001) filas.push({ ...comun, CLASE: "B", CANTIDAD: falta, TIPO_ORIGEN: "SIN_ORIGEN", ORIGEN_ID: null });
+      return;
+    }
+    const calculos = (topes[i] || []).filter(Boolean);
+    const porc = Number(l.POR_DSC_AP) || 0;
+    const cumple = calculos.find((t) => porc <= t.tope + TOLERANCIA_DESCUENTO);
+    const t = cumple || calculos.reduce((a, b) => (!a || b.tope > a.tope ? b : a), null);
+    const especial = Boolean(t && t.especial);
+    if (porc <= 0 && !especial) return;
+    const precio = Number(l.MON_PRC_MX) || 0;
+    const total = Number(l.MON_TOT) || 0;
+    const rebaja =
+      especial && t.precioLista && precio > 0 && t.precioLista > precio ? (total * (t.precioLista - precio)) / precio : 0;
+    filas.push({
+      ...comun,
+      CLASE: "D",
+      MON_PRC_MX: precio,
+      MON_TOT: total,
+      POR_DSC_AP: porc,
+      MON_DSC: Number(l.MON_DSC) || 0,
+      REBAJA_PRECIO: Math.round(rebaja * 10000) / 10000,
+      TOPE: t ? t.tope : null,
+      SOBRE_TOPE: t && !cumple ? "S" : "N",
+      TIPO_ORIGEN: t && t.origen ? t.origen.TIPO : "SIN_ORIGEN",
+      ORIGEN_ID: t && t.origen ? t.origen.ID : null,
+      ORIGEN_ESPECIAL_ID: t && t.origenEspecial ? t.origenEspecial.ID : null,
+    });
+  });
+  return filas;
+};
+
+// Encabezado de alFAC_ENC_PED por COD_CIA + NUM_PED (con UPDLOCK; va dentro de la transaccion).
+const buscarPedidoErp = async (COD_CIA, NUM_PED, transaction) => {
+  const [existe] = await sequelize.query(
+    `SELECT TOP 1 COD_ZON, COD_CLT, CONVERT(varchar(19), HOR_INI, 120) AS HOR_INI
+       FROM COAGRO2.erpadmin.alFAC_ENC_PED WITH (UPDLOCK)
+      WHERE COD_CIA = :COD_CIA AND NUM_PED = :NUM_PED`,
+    { replacements: { COD_CIA, NUM_PED }, type: QueryTypes.SELECT, transaction }
+  );
+  return existe || null;
+};
+
+// Mismo cliente y misma hora de inicio = es el mismo documento (reenvio).
+const esReenvio = (guardado, enc) =>
+  texto(guardado.COD_CLT) === texto(enc.COD_CLT) && texto(guardado.HOR_INI) === texto(enc.HOR_INI);
+
+// Inserta encabezado + lineas en alFAC_ENC_PED / alFAC_DET_PED. La usa el enviar y la aprobacion de
+// un pedido pendiente por descuento (controllers/fr/pedidoPendiente.js), con lo que mando la app.
+const insertarPedido = async (enc, lineas, { COD_CIA, COD_ZON, NUM_PED, TIP_DOC }, transaction) => {
+  await insertar(
+    "alFAC_ENC_PED",
+    { ...tomarColumnas(enc, COLUMNAS_ENC), COD_CIA, COD_ZON, NUM_PED, TIP_DOC },
+    FECHAS_ENC,
+    transaction
+  );
+  for (const l of lineas) {
+    await insertar(
+      "alFAC_DET_PED",
+      { ...tomarColumnas(l, COLUMNAS_DET), COD_CIA, NUM_PED, TIP_DOC },
+      [],
+      transaction
+    );
+  }
+};
+
+// Cotizacion aprobada por el vendedor que sigue esperando aprobacion de descuento (no esta en
+// alFAC_ENC_PED). Si esta pendiente, se guarda la aprobacion en FR_PEDIDO_PENDIENTE (TIP_DOC 'F',
+// FEC_PED/FEC_DES nuevos): al aprobar el descuento entra directo como pedido. null = no hay pendiente.
+const aprobarCotizacionPendiente = async ({ COD_CIA, COD_ZON, NUM_PED, FEC_PED, FEC_DES }, salida, transaction) => {
+  const pend = await buscarPendiente(COD_CIA, NUM_PED, transaction);
+  if (!pend || texto(pend.COD_ZON) !== COD_ZON) return null;
+  const extra = { pendienteAprobacion: pend.ESTADO === "P", estadoAprobacion: pend.ESTADO, idAprobacion: pend.ID };
+  if (pend.ESTADO === "N") {
+    return {
+      ...salida, ...extra, ok: false, rechazado: true,
+      error: `La cotización ${NUM_PED} fue rechazada por el supervisor (descuento sobre el tope)`,
+    };
+  }
+  // 'S' ya esta en alFAC_ENC_PED (no llega aqui salvo carrera); 'F' = reenvio de la misma aprobacion.
+  if (pend.ESTADO !== "P" || texto(pend.TIP_DOC) === "F") return { ...salida, ...extra, ok: true, duplicado: true };
+
+  const [fila] = await sequelize.query(`SELECT DATOS FROM ${TABLA_PENDIENTE} WHERE ID = :ID`, {
+    replacements: { ID: pend.ID },
+    type: QueryTypes.SELECT,
+    transaction,
+  });
+  const datos = JSON.parse(fila.DATOS);
+  datos.encabezado = { ...datos.encabezado, TIP_DOC: "F", FEC_PED, ...(FEC_DES ? { FEC_DES } : {}) };
+  await sequelize.query(
+    `UPDATE ${TABLA_PENDIENTE}
+        SET TIP_DOC = 'F', FEC_PED = CONVERT(datetime, :FEC_PED, 120), DATOS = :DATOS
+      WHERE ID = :ID AND ESTADO = 'P'`,
+    { replacements: { ID: pend.ID, FEC_PED, DATOS: JSON.stringify(datos) }, transaction }
+  );
+  return { ...salida, ...extra, ok: true };
 };
 
 // Aprobar una cotizacion ya enviada = convertirla en pedido (TIP_DOC 'C' -> 'F' en encabezado y lineas).
@@ -634,7 +856,12 @@ const procesarAprobacion = async (contexto, a) => {
           WHERE COD_CIA = :COD_CIA AND NUM_PED = :NUM_PED AND COD_ZON = :COD_ZON`,
         { replacements: llave, type: QueryTypes.SELECT, transaction }
       );
-      if (!enc) return { ...salida, ok: false, error: `La cotización ${NUM_PED} no existe en la ruta ${COD_ZON}` };
+      if (!enc) {
+        // Fase 1b: puede estar esperando aprobacion de descuento (FR_PEDIDO_PENDIENTE).
+        const pend = await aprobarCotizacionPendiente({ ...llave, FEC_PED, FEC_DES }, salida, transaction);
+        if (pend) return pend;
+        return { ...salida, ok: false, error: `La cotización ${NUM_PED} no existe en la ruta ${COD_ZON}` };
+      }
 
       const tipo = texto(enc.TIP_DOC);
       // Ya es pedido: reenvio de la misma aprobacion.
@@ -677,7 +904,7 @@ const esMonto = (v) => v !== "" && v !== null && v !== undefined && Number.isFin
 //      de precio tambien "consume" las unidades del CCF, como lo hace la app.
 //  - Cada linea: cantidad > 0 y MON_PRC_MX <= PRE_UNI del CCF (+0.01).
 //  - Notas POR MONTO (COD_MODIFICACION 02 rebaja, 03 correccion, 99 otro; cambio pedido por la app,
-//    nov 2026): no llevan articulos del CCF sino UNA linea base COD_ART '0000' (IND_DEV 'P', ART_BON '0',
+//    nov 2026): no llevan articulos del CCF sino UNA linea base COD_ART '00000' (IND_DEV 'P', ART_BON '0',
 //    CNT_MAX 1, CNT_MIN 0). No se revisan articulo, cantidad ni precio; en su lugar:
 //      MON_SIV + MON_IMP_VT + MON_IMP_CS de esta nota <= MON_FAC del CCF (incluye IVA; solo lineas
 //      vendidas, sin bonificaciones) - el mismo total de las OTRAS notas de ese CCF (cualquier handheld,
@@ -687,7 +914,10 @@ const esMonto = (v) => v !== "" && v !== null && v !== undefined && Number.isFin
 const PREFIJO_CCF = "DTE-03-";
 const MOTIVOS_POR_MONTO = ["02", "03", "99"];
 // Linea base de las notas por monto. No existe en ARTICULO (ni erpadmin ni CINCOH): se acepta solo aqui.
-const ARTICULO_BASE_NC = "0000";
+// La app (migracion v39) la manda como '00000' (misma longitud que los demas articulos); se sigue
+// aceptando '0000' por equipos con una version anterior de la app.
+const ARTICULO_BASE_NC = "00000";
+const CODIGOS_BASE_NC = new Set([ARTICULO_BASE_NC, "0000"]);
 const TOLERANCIA_MONTO_NC = 0.01;
 const totalNc = (e) => (Number(e.MON_SIV) || 0) + (Number(e.MON_IMP_VT) || 0) + (Number(e.MON_IMP_CS) || 0);
 const centavos = (n) => (Math.round(n * 100) / 100).toFixed(2);
@@ -839,7 +1069,7 @@ const procesarNotaCredito = async (contexto, n) => {
   if (texto(enc.NCFMODIFICADO) && texto(enc.NCFMODIFICADO) !== NUM_REF) {
     return falla(`NCFMODIFICADO (${texto(enc.NCFMODIFICADO)}) debe ser igual a NUM_REF (${NUM_REF})`);
   }
-  // 02/03/99: una sola linea base '0000' (ver validarContraCcf).
+  // 02/03/99: una sola linea base '00000' (o '0000' de apps viejas; ver validarContraCcf).
   const porMonto = MOTIVOS_POR_MONTO.includes(motivo);
   const total = totalNc(enc);
   if (porMonto) {
@@ -857,7 +1087,7 @@ const procesarNotaCredito = async (contexto, n) => {
     const linea = l || {};
     const COD_ART = texto(linea.COD_ART);
     if (!COD_ART) return falla("Cada linea debe traer COD_ART");
-    if (COD_ART === ARTICULO_BASE_NC) {
+    if (CODIGOS_BASE_NC.has(COD_ART)) {
       if (!porMonto) {
         return falla(`El articulo ${ARTICULO_BASE_NC} solo se usa en notas por monto (${MOTIVOS_POR_MONTO.join(", ")})`);
       }
@@ -1602,6 +1832,10 @@ const postSyncEnviar = async (req, res) => {
           type: QueryTypes.SELECT,
         })
       : [];
+    const modoDescuento = {
+      validar: validarDescuentoActiva(),
+      aprobacion: pedidos.length || aprobaciones.length ? await aprobacionDescuentoActiva() : false,
+    };
     const contexto = {
       cuentasBanco: new Set(cuentasBanco.map((c) => `${texto(c.COD_CIA)}|${texto(c.COD_BCO)}|${texto(c.CTA_BCO)}`)),
       rutas: new Set(req.mobile.codigosRuta),
@@ -1614,8 +1848,13 @@ const postSyncEnviar = async (req, res) => {
       agenteDeRuta: new Map(req.mobile.rutas.map((r) => [texto(r.RUTA), texto(r.AGENTE)])),
       // Ultimo DIVISION_GEOGRAFICA1/2/3 de cada cliente en este envio (para validarDivision).
       divisionesEnvio: divisionesDelEnvio(cambiosCliente),
-      // null = validacion de descuento apagada (FR_VALIDAR_DESCUENTO distinto de S).
-      topesDescuento: validarDescuentoActiva() && pedidos.length ? await topesDePedidos(pedidos) : null,
+      // validar = FR_VALIDAR_DESCUENTO=S; aprobacion = FR_DESCUENTO_APROBACION (default S) + tabla
+      // FR_PEDIDO_PENDIENTE creada. topesDescuento null = ninguna de las dos (no se revisa el descuento).
+      modoDescuento,
+      topesDescuento:
+        (modoDescuento.validar || modoDescuento.aprobacion) && pedidos.length
+          ? await topesDePedidos(pedidos)
+          : null,
       // Bonificacion permitida por pedido (solo los que traen lineas ART_BON 'B'); ver utils/bonificacionFr.js.
       bonificaciones: pedidos.some(pedidoConBonificacion) ? await calcularBonificacionesPermitidas(pedidos) : null,
     };
@@ -1657,4 +1896,8 @@ module.exports = {
   postSyncEnviar, COLUMNAS_ENC, COLUMNAS_DET, FECHAS_ENC, COLUMNAS_ENC_DEV, COLUMNAS_DET_DEV, FECHAS_ENC_DEV,
   FECHAS_ENC_INV,
   IND_DEV_NC, MOTIVOS_NC,
+  // Fase 1b: aprobar un pedido pendiente por descuento (controllers/fr/pedidoPendiente.js).
+  insertarPedido, buscarPedidoErp, esReenvio,
+  // Fase 3: origen de descuentos/regalos de un pedido (controllers/fr/supervisorPromociones.js).
+  filasPromocion, topesDePedidos,
 };
