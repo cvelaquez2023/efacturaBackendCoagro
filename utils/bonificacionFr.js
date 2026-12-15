@@ -5,10 +5,16 @@
 // Regla: la MISMA de la web y de la app (utils/precioFr.js -> calcularPrecio, promociones TIPO 'B'):
 //   - Promociones ACTIVA 'S', vigentes en FEC_PED, dirigidas al pedido: DESTINO T, R (ruta del pedido
 //     = COD_ZON), C (COD_CLT) o K (CLIENTE_CIA.TIPO_CLI del cliente, catalogo alFAC_TIPO_CLI).
-//   - Por cada articulo VENDIDO (lineas con ART_BON distinto de 'B'; si el articulo va en varias
-//     lineas se suman, tambien las partes de una linea que la app partio): veces = floor(cantidad / CANTIDAD_MIN) del producto de la promocion que lo
-//     incluye (ALCANCE A codigo, L CLASIFICACION3, T texto en DES_ART), y se permite
-//     CANTIDAD * veces de cada articulo de FR_PROMOCION_BONIFICADO. Los productos no se suman entre si.
+//   - Por FAMILIA: se suman las unidades VENDIDAS (lineas con ART_BON distinto de 'B', tambien las
+//     partes de una linea que la app partio) de todos los articulos que entran en algun producto de la
+//     promocion (ALCANCE A codigo, L CLASIFICACION3, T texto en DES_ART); se pueden mezclar
+//     presentaciones (1 Credelio 100 ml + 1 de 200 ml = 2). veces = floor(familia / CANTIDAD_MIN) y se
+//     permite CANTIDAD * veces de cada articulo de FR_PROMOCION_BONIFICADO, UNA vez por promocion.
+//   - Con FR_REPARTO_BONIFICACION=S las promociones se REPARTEN las unidades (cada unidad cuenta para una
+//     sola promocion; primero la de mayor CANTIDAD_MIN): ver bonificacionesPedido en utils/precioFr.js.
+//   - BENEFICIO de la linea comprada (opcional, utils/beneficioFr.js): sus unidades solo cuentan para las
+//     promociones que nombra, con tope de veces 'promo:ID*N'. La linea de flete nunca cuenta.
+//   - Solo promociones con al menos un FR_PROMOCION_BONIFICADO.
 //   - Lo permitido de varias promociones se suma por articulo regalado.
 //   cantidad = CNT_MAX + CNT_MIN / FACTOR_VENTA (si FACTOR_VENTA > 1; si no, solo CNT_MAX), igual que
 //   utils/topeDescuento.js.
@@ -23,7 +29,14 @@
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../config/mssql");
-const { calcularPrecio } = require("./precioFr");
+const { bonificacionesPedido } = require("./precioFr");
+const { leerBeneficio, beneficioDe } = require("./beneficioFr");
+
+// Reparto entre promociones B (utils/precioFr.js -> bonificacionesPedido): SOLO con
+// FR_REPARTO_BONIFICACION=S en el .env. Apagado, cada promocion cuenta la familia completa y lo de
+// varias promociones se suma (lo que calculan las apps sin el reparto): encenderlo cuando todas las
+// handhelds tengan la version con reparto, o se rechazarian sus pedidos.
+const repartoBonificacionActivo = () => txt(process.env.FR_REPARTO_BONIFICACION).toUpperCase() === "S";
 
 const lineasDe = (p) => (Array.isArray(p && p.lineas) ? p.lineas : []);
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
@@ -66,11 +79,24 @@ const cantidadLinea = (l, art) => {
 
 const pedidoConBonificacion = (p) => lineasDe(p).some(esBonificada);
 
+// Articulos de flete (RUTA_CONSECUT_RT.ARTICULO_FLETE, hoy '103'): su linea nunca cuenta como unidad vendida
+// para promociones (ni regalos ni familia de descuento).
+const articulosFlete = async () => {
+  const filas = await sequelize.query(
+    `SELECT DISTINCT UPPER(LTRIM(RTRIM(ARTICULO_FLETE))) AS F
+       FROM COAGRO2.erpadmin.RUTA_CONSECUT_RT WHERE ARTICULO_FLETE IS NOT NULL`,
+    { type: QueryTypes.SELECT }
+  );
+  return new Set(filas.map((f) => f.F).filter(Boolean));
+};
+
 /**
  * @param {Array<{ encabezado, lineas }>} pedidos  los del envio
- * @returns {Promise<Map<object, { permitido, regalado, porPromocion }>>} pedido -> permitido/regalado
- *          (COD_ART regalado en mayusculas -> cantidad) y porPromocion (COD_ART regalado ->
- *          [{ promocionId, cantidad }], en orden; para registrar que promocion dio el regalo, Fase 3).
+ * @returns {Promise<Map<object, { permitido, regalado, porPromocion, familiaDe }>>} pedido -> permitido/regalado
+ *          (COD_ART regalado en mayusculas -> cantidad), porPromocion (COD_ART regalado ->
+ *          [{ promocionId, cantidad }], en orden; para registrar que promocion dio el regalo, Fase 3) y
+ *          familiaDe (COD_ART regalado -> Set de COD_ART vendidos de las familias de las promociones que
+ *          lo dan; para COD_ART_RFR).
  *          Solo trae los pedidos con alguna linea bonificada.
  */
 const calcularBonificacionesPermitidas = async (pedidos) => {
@@ -81,7 +107,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
   const codigos = unicos(conBonif.flatMap((p) => lineasDe(p).map((l) => txt(l && l.COD_ART))));
   const clientes = unicos(conBonif.map((p) => txt(p.encabezado && p.encabezado.COD_CLT)));
 
-  const [articulos, tipos, promos] = await Promise.all([
+  const [articulos, tipos, promos, flete] = await Promise.all([
     porLotes(codigos, (lote) =>
       sequelize.query(
         `SELECT LTRIM(RTRIM(COD_ART)) AS COD_ART, FACTOR_VENTA, CLASIFICACION3, DES_ART
@@ -104,6 +130,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
         WHERE TIPO = 'B' AND ACTIVA = 'S'`,
       { type: QueryTypes.SELECT }
     ),
+    articulosFlete(),
   ]);
 
   const ids = promos.map((p) => p.ID);
@@ -131,35 +158,47 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
   for (const p of conBonif) {
     const enc = p.encabezado || {};
     const fecha = txt(enc.FEC_PED).slice(0, 10);
-    // Cantidad vendida por articulo (varias lineas del mismo articulo se suman).
+    // Unidades vendidas por articulo + BENEFICIO (las partes de una linea partida se suman; sin flete).
     const vendido = new Map();
     for (const l of lineasDe(p)) {
       if (!l || esBonificada(l)) continue;
       const k = norm(l.COD_ART);
-      vendido.set(k, (vendido.get(k) || 0) + cantidadLinea(l, articuloDe.get(k)));
+      if (flete.has(k)) continue;
+      const clave = `${k}|${txt(l.BENEFICIO).toLowerCase()}`;
+      const v = vendido.get(clave) || { codArt: k, beneficio: beneficioDe(l), cantidad: 0 };
+      v.cantidad += cantidadLinea(l, articuloDe.get(k));
+      vendido.set(clave, v);
     }
+    const items = [...vendido.values()]
+      .filter((v) => v.cantidad > 0)
+      .map(({ codArt, beneficio, cantidad }) => {
+        const art = articuloDe.get(codArt) || { COD_ART: codArt };
+        return {
+          articulo: { articulo: art.COD_ART, linea: art.CLASIFICACION3, descripcion: art.DES_ART },
+          cantidad,
+          beneficio,
+        };
+      });
+    const bonificaciones = bonificacionesPedido({
+      items,
+      promociones,
+      fecha,
+      cliente: txt(enc.COD_CLT),
+      rutas: [txt(enc.COD_ZON)],
+      tipoCliente: tipoDe.get(norm(enc.COD_CLT)),
+      reparto: repartoBonificacionActivo(),
+    });
     const permitido = new Map();
     const porPromocion = new Map();
-    for (const [codArt, cantidad] of vendido) {
-      if (!(cantidad > 0)) continue;
-      const art = articuloDe.get(codArt) || { COD_ART: codArt };
-      const { bonificaciones } = calcularPrecio({
-        precioBase: null,
-        articulo: { articulo: art.COD_ART, linea: art.CLASIFICACION3, descripcion: art.DES_ART },
-        cantidad,
-        fecha,
-        cliente: txt(enc.COD_CLT),
-        rutas: [txt(enc.COD_ZON)],
-        tipoCliente: tipoDe.get(norm(enc.COD_CLT)),
-        promociones,
-      });
-      for (const b of bonificaciones) {
-        for (const a of b.articulos) {
-          const k = norm(a.articulo);
-          permitido.set(k, (permitido.get(k) || 0) + (Number(a.cantidad) || 0));
-          if (!porPromocion.has(k)) porPromocion.set(k, []);
-          porPromocion.get(k).push({ promocionId: b.promocionId, cantidad: Number(a.cantidad) || 0 });
-        }
+    const familiaDe = new Map();
+    for (const b of bonificaciones) {
+      for (const a of b.articulos) {
+        const k = norm(a.articulo);
+        permitido.set(k, (permitido.get(k) || 0) + (Number(a.cantidad) || 0));
+        if (!porPromocion.has(k)) porPromocion.set(k, []);
+        porPromocion.get(k).push({ promocionId: b.promocionId, cantidad: Number(a.cantidad) || 0 });
+        if (!familiaDe.has(k)) familiaDe.set(k, new Set());
+        for (const f of b.familia) familiaDe.get(k).add(f);
       }
     }
     // Cantidad regalada pedida, con el mismo factor que las vendidas.
@@ -169,7 +208,7 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
       const k = norm(l.COD_ART);
       regalado.set(k, (regalado.get(k) || 0) + cantidadLinea(l, articuloDe.get(k)));
     }
-    resultado.set(p, { permitido, regalado, porPromocion });
+    resultado.set(p, { permitido, regalado, porPromocion, familiaDe });
   }
   return resultado;
 };
@@ -177,15 +216,56 @@ const calcularBonificacionesPermitidas = async (pedidos) => {
 const redondeo = (n) => Math.round(n * 10000) / 10000;
 const TOLERANCIA = 0.0001;
 
-// Mensaje del primer articulo regalado de mas; null si todo cuadra (o el pedido no trae regalos).
+// Mensaje con TODOS los articulos regalados de mas (enviado vs permitido); null si todo cuadra (o el pedido
+// no trae regalos).
 const errorBonificacion = (calculo, NUM_PED) => {
   if (!calculo) return null;
+  const fallas = [];
   for (const [codArt, cantidad] of calculo.regalado) {
     const permitida = calculo.permitido.get(codArt) || 0;
     if (cantidad > permitida + TOLERANCIA) {
-      return permitida > 0
-        ? `Pedido ${NUM_PED}: la bonificacion de ${codArt} (${redondeo(cantidad)}) supera la que dan las promociones (${redondeo(permitida)})`
-        : `Pedido ${NUM_PED}: ninguna promocion vigente regala ${codArt} con lo que lleva el pedido`;
+      fallas.push(
+        permitida > 0
+          ? `la bonificacion de ${codArt} (${redondeo(cantidad)}) supera la que dan las promociones (${redondeo(permitida)})`
+          : `ninguna promocion vigente regala ${codArt} con lo que lleva el pedido (enviado ${redondeo(cantidad)}, permitido 0)`
+      );
+    }
+  }
+  return fallas.length ? `Pedido ${NUM_PED}: ${fallas.join("; ")}` : null;
+};
+
+// COD_ART_RFR de cada regalada debe ser una linea comprada de la FAMILIA de alguna promocion que regala ese
+// articulo (cualquier linea de la familia, no la del mismo articulo). Se revisa despues de errorBonificacion
+// (si el articulo no lo regala ninguna promocion, ya fallo ahi). Las del legado sin RFR no se revisan.
+const errorReferenciasBonificacion = (calculo, p, NUM_PED) => {
+  if (!calculo) return null;
+  const vendidas = new Map();
+  for (const l of lineasDe(p)) if (l && !esBonificada(l)) vendidas.set(txt(l.NUM_LN), l);
+  for (const [i, l] of lineasDe(p).entries()) {
+    if (!l || !esBonificada(l)) continue;
+    const rfr = txt(l.COD_ART_RFR);
+    const comprada = rfr && vendidas.get(rfr);
+    if (!comprada) continue; // sin RFR (legado) o RFR invalido: lo revisa errorLineasBonificadas
+    const familia = calculo.familiaDe.get(norm(l.COD_ART));
+    if (familia && !familia.has(norm(comprada.COD_ART))) {
+      return (
+        `Pedido ${NUM_PED}, linea ${txt(l.NUM_LN) || i + 1} (${txt(l.COD_ART)}): COD_ART_RFR '${rfr}' es ` +
+        `${txt(comprada.COD_ART)}, que no es de la familia de ninguna promocion que regale ${txt(l.COD_ART)}`
+      );
+    }
+  }
+  return null;
+};
+
+// BENEFICIO (opcional, solo en lineas compradas; utils/beneficioFr.js): si viene, debe tener un formato valido.
+const errorBeneficios = (p, NUM_PED) => {
+  for (const [i, l] of lineasDe(p).entries()) {
+    if (!l || esBonificada(l) || !txt(l.BENEFICIO)) continue;
+    if (!leerBeneficio(l.BENEFICIO).ok) {
+      return (
+        `Pedido ${NUM_PED}, linea ${txt(l.NUM_LN) || i + 1} (${txt(l.COD_ART)}): BENEFICIO '${txt(l.BENEFICIO)}' ` +
+        `no es valido (cliente, condicion, ninguno, promo:ID o promo:ID*N,ID*N)`
+      );
     }
   }
   return null;
@@ -194,9 +274,9 @@ const errorBonificacion = (calculo, NUM_PED) => {
 // Forma de las lineas (sin BD), acordada con la app (nov 2026; regla de Softland: una linea comprada
 // lleva UN solo articulo bonificado):
 //   - ART_BON '0' (vendida) o 'B' (regalada); vacio = vendida. ('1' de la app vieja ya llega como 'B'.)
-//   - La regalada lleva COD_ART_RFR = NUM_LN (texto) de la linea comprada que la gana, que debe existir
-//     en el mismo pedido y ser vendida. Si una compra gana varios regalos la app la PARTE (cada regalo
-//     extra toma 1 unidad), asi que cada bonificado apunta a su propia parte.
+//   - La regalada lleva COD_ART_RFR = NUM_LN (texto) de una linea comprada del mismo pedido; desde dic 2026
+//     cualquier linea de la FAMILIA de una promocion que regala ese articulo (errorReferenciasBonificacion).
+//     Para "un regalo por linea" la app PARTE una compra (mismo COD_ART, otra NUM_LN): las partes se suman.
 //   - Una linea comprada con mas de un bonificado se deja pasar con advertencia en el log (la app lo
 //     permite cuando no alcanzan las unidades para partir).
 //   - Las vendidas llevan COD_ART_RFR null.
@@ -255,6 +335,10 @@ const errorLineasBonificadas = (p, NUM_PED) => {
 
 module.exports = {
   calcularBonificacionesPermitidas,
+  repartoBonificacionActivo,
+  errorReferenciasBonificacion,
+  errorBeneficios,
+  articulosFlete,
   errorBonificacion,
   errorLineasBonificadas,
   esBonificada,

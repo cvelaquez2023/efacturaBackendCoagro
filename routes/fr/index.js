@@ -27,6 +27,7 @@ router.use("/grupoArticuloRt", require("./grupoArticuloRt"));
 router.use("/handheldRt", require("./handheldRt"));
 router.use("/rutaRt", require("./rutaRt"));
 router.use("/clienteRt", require("./clienteRt"));
+router.use("/clientePotencial", require("./clientePotencial"));
 router.use("/articuloRt", require("./articuloRt"));
 router.use("/clienteErp", require("./clienteErp"));
 router.use("/facturaErp", require("./facturaErp"));

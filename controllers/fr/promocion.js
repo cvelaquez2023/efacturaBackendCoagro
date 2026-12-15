@@ -9,6 +9,7 @@ const {
 } = require("../../models");
 const { getPaginacion, respuestaPaginada } = require("../../utils/paginacion");
 const { vacio, toSN, usuarioActual, existeArticulo, validarAlcanceValor } = require("../../utils/alcanceFr");
+const { repartoBonificacionActivo } = require("../../utils/bonificacionFr");
 
 // Traduce los errores de Sequelize/SQL Server a mensajes claros para el cliente.
 const parseErrores = (error, fallback) => {
@@ -95,8 +96,9 @@ const leerDestinos = (lista, destino) => {
 /**
  * Valida la promocion completa (encabezado final + productos + destinos + bonificados).
  * `productos`/`destinos`/`bonificados` en null = no se tocan (PUT parcial) y no se validan.
- * Bonificacion (TIPO B), proporcional y por producto: cada producto necesita CANTIDAD_MIN
- * ("por cada X") y la promocion al menos un articulo regalado.
+ * Bonificacion (TIPO B), proporcional: cada producto necesita CANTIDAD_MIN ("por cada X") y la
+ * promocion al menos un articulo regalado. D y B cuentan por familia (suma de todos sus productos),
+ * por eso todos sus productos llevan el mismo CANTIDAD_MIN.
  */
 const validarPromocion = async (p, productos, destinos, bonificados = null) => {
   const errores = [];
@@ -149,6 +151,17 @@ const validarPromocion = async (p, productos, destinos, bonificados = null) => {
       }
       const e = await validarAlcanceValor(prod.ALCANCE, prod.VALOR, pre);
       if (e) errores.push(e);
+    }
+    // Familia (D y B): las unidades de TODOS los productos de la promocion se suman (se pueden mezclar
+    // presentaciones), asi que el minimo es uno solo para la promocion: todos con el mismo CANTIDAD_MIN.
+    if ((p.TIPO === "D" || p.TIPO === "B") && productos.length > 1) {
+      const minimos = new Set(productos.map((x) => (vacio(x.CANTIDAD_MIN) ? "" : String(Number(x.CANTIDAD_MIN)))));
+      if (minimos.size > 1) {
+        errores.push(
+          "Todos los productos deben tener la misma cantidad mínima: la promoción suma las unidades de " +
+            "todos sus productos (se pueden mezclar presentaciones)."
+        );
+      }
     }
   }
 
@@ -256,7 +269,10 @@ const erroresBonificacion = (productos, bonificados) => {
 
 // Otras promociones B activas que se cruzan en fechas y en un producto (mismo ALCANCE + VALOR) y que,
 // juntas con esta, regalan mas articulos distintos que el menor CANTIDAD_MIN de ese producto.
+// Con el reparto (FR_REPARTO_BONIFICACION=S) no aplica: cada vez de cada promocion consume sus propias
+// unidades (>= sus regalos distintos), asi que siempre hay lineas para partir.
 const advertenciasCruce = async (id, p, productos, bonificados) => {
+  if (repartoBonificacionActivo()) return [];
   if (p.TIPO !== "B" || p.ACTIVA === "N" || !(productos || []).length) return [];
   const otras = await frPromocionModel.findAll({
     where: {

@@ -19,9 +19,17 @@
 //   - PROMOCIONALES_RT   <- promocionales (llave HANDHELD + CLIENTE + FECHA_SOLICITUD; ver procesarPromocional)
 //   - cliente / CLIENTE_CIA / RUTA_CLIENTE <- cambiosCliente (datos del cliente editados en la app;
 //                                             ver procesarCambioCliente y CAMPOS_CAMBIO_CLIENTE)
+//   - cliente / CLIENTE_CIA (POTENCIAL 'S') / RUTA_CLIENTE / CLIENTE_UBICACION <- clientesPotenciales
+//                                             (cliente provisional creado por el vendedor; ver procesarClientePotencial)
 //
 // Request (cualquier arreglo puede venir vacio u omitirse):
 // {
+//   clientesPotenciales: [{ COD_CLT: 'P' + HANDHELD + digitos, RUTA, DIA (1 lunes..7 domingo),
+//                   NOM_CLT, DIR_CLT, ALIAS?, NIVEL_PRECIO?, NOM_CTO?, NUM_TEL?, CORREO?,
+//                   CONTRIBUYENTE? (NIT), CODIGO? (NRC), RAZONSOCIAL?, SUBTIPODOC? (codigo FAC),
+//                   codActividad?, desActividad?, TIPO_CLI?, DIVISION_GEOGRAFICA1/2/3?,
+//                   nomEncargadoCompras?, telEncargadoCompras?, nomEncargadoPagos?, telEncargadoPagos?,
+//                   LATITUD?, LONGITUD?, ALTITUD? }]   // ver procesarClientePotencial
 //   ubicaciones: [{ RUTA, CLIENTE, LATITUD, LONGITUD, ALTITUD }],
 //   visitas:     [{ CLIENTE, RUTA, INICIO, FIN, FECHA_PLAN, NOTAS, TIPO, RAZON,
 //                   ubicacion: { LATITUD, LONGITUD, ALTITUD, TIEMPO_GPS, TIEMPO_PDA } | null }],
@@ -46,6 +54,7 @@
 // {
 //   success: true, errors: [],
 //   result: {
+//     clientesPotenciales: [{ COD_CLT, ok, duplicado?, error? }],
 //     ubicaciones:  [{ RUTA, CLIENTE, ok, error? }],
 //     visitas:      [{ CLIENTE, RUTA, INICIO, ok, duplicado?, error? }],
 //     pedidos:      [{ COD_ZON, NUM_PED, ok, duplicado?, conflicto?, error? }],
@@ -62,7 +71,7 @@
 // success: false solo si el request entero es invalido (formato); el token lo valida mobileSession (401).
 //
 // Notas:
-//  - Se procesa en orden: ubicaciones, visitas, pedidos, aprobaciones, notasCredito, inventarios, depositos,
+//  - Se procesa en orden: clientesPotenciales, ubicaciones, visitas, pedidos, aprobaciones, notasCredito, inventarios, depositos,
 //    promocionales, consecutivos, cambiosCliente. Cada registro es
 //    independiente: uno con error no impide guardar los demas.
 //  - No duplica: una visita que ya existe responde ok con duplicado: true y NO se sobrescribe (el
@@ -78,12 +87,14 @@
 //    lineas salen del encabezado. SUBTIPO_DESCRIPCION no existe en alFAC_ENC_PED: se ignora.
 //  - alFAC_DET_PED no tiene COD_ZON: un NUM_PED no puede repetirse entre rutas de la misma compania.
 //  - Bonificacion (lineas con ART_BON 'B', siempre activa): lo regalado por articulo no puede pasar de
-//    lo que dan las promociones TIPO 'B' vigentes para el pedido (proporcional, por producto, misma
-//    regla que utils/precioFr.js; ver utils/bonificacionFr.js). Compradas y regaladas se suman por
+//    lo que dan las promociones TIPO 'B' vigentes para el pedido (por familia y, con
+//    FR_REPARTO_BONIFICACION=S, repartiendo las unidades; utils/precioFr.js -> bonificacionesPedido). Compradas y regaladas se suman por
 //    articulo en todo el pedido (no por linea partida). Regalar menos esta bien. Si un articulo
 //    se regala de mas se rechaza ESE documento (ok: false, error). Solo al insertar, como el descuento.
 //    ART_BON admite 0/B; el '1' de la app vieja se guarda 'B' (normalizarArtBon). Cada regalada trae
-//    COD_ART_RFR = NUM_LN de la linea comprada que la gana; trae MON_PRC_MX (siempre el precio de lista,
+//    COD_ART_RFR = NUM_LN de una linea comprada de la FAMILIA de una promocion que regala ese articulo
+//    (errorReferenciasBonificacion). Linea comprada con BENEFICIO opcional (utils/beneficioFr.js; no se
+//    guarda, limita fuentes de descuento y regalos); mal formado = rechazo. Trae MON_PRC_MX (siempre el precio de lista,
 //    aunque la comprada vaya a precio especial), MON_PRC_MN
 //    y MON_TOT con valor, que se guardan tal cual, y MON_DSC / POR_DSC_AP / impuestos en 0
 //    (errorLineasBonificadas). Los totales del encabezado vienen de la app SIN los bonificados y no se
@@ -168,6 +179,9 @@ const {
   calcularBonificacionesPermitidas,
   errorBonificacion,
   errorLineasBonificadas,
+  errorReferenciasBonificacion,
+  errorBeneficios,
+  articulosFlete,
   esBonificada,
   normalizarArtBon,
   pedidoConBonificacion,
@@ -329,6 +343,14 @@ const validarRutaCliente = (contexto, ruta, cliente) => {
   return null;
 };
 
+// Clientes potenciales (CLIENTE_CIA.POTENCIAL = 'S'): solo admiten visitas, ubicaciones, cotizaciones
+// y cambios de datos. Devuelve el mensaje para lo que no (pedido, aprobar cotizacion, nota de credito,
+// inventario, promocional) o null si el cliente no es potencial.
+const bloqueoPotencial = (contexto, cliente, que) =>
+  contexto.potenciales.has(cliente)
+    ? `El cliente ${cliente} es un cliente potencial: solo admite visitas y cotizaciones (no ${que})`
+    : null;
+
 const fechaInvalida = (registro, campos) =>
   campos.find((c) => registro[c] !== undefined && registro[c] !== null && !FECHA_REGEX.test(texto(registro[c])));
 
@@ -440,6 +462,7 @@ const fechasDeValidacion = (enc, conHoy = true) => {
 // por cada fecha de fechasDeValidacion (el primero es FEC_PED). Una linea se acepta si cumple con
 // cualquiera. conHoy: false = sin la fecha de hoy (reportes de pedidos ya guardados).
 const topesDePedidos = async (pedidos, { conHoy = true } = {}) => {
+  const flete = await articulosFlete();
   const filas = [];
   const dueno = [];
   for (const p of pedidos) {
@@ -459,6 +482,12 @@ const topesDePedidos = async (pedidos, { conHoy = true } = {}) => {
       t.CNT_MIN += Number(l.CNT_MIN) || 0;
       totalArticulo.set(k, t);
     }
+    // Promociones D/B por familia: suman las unidades de todos los articulos del pedido que entran en
+    // la promocion (mezclando presentaciones). Mismo arreglo para todas las lineas del pedido.
+    // El flete nunca cuenta para la familia.
+    const ARTICULOS_PEDIDO = [...totalArticulo]
+      .filter(([COD_ART]) => !flete.has(COD_ART.toUpperCase()))
+      .map(([COD_ART, t]) => ({ COD_ART, ...t }));
     for (const l of lineas) {
       // Las bonificadas se agregan solo para mantener el orden por indice (revisarDescuento las salta).
       const total = l && !esBonificada(l) ? totalArticulo.get(texto(l.COD_ART)) : null;
@@ -469,6 +498,8 @@ const topesDePedidos = async (pedidos, { conHoy = true } = {}) => {
         CNT_MAX: total ? total.CNT_MAX : l && l.CNT_MAX,
         CNT_MIN: total ? total.CNT_MIN : l && l.CNT_MIN,
         MON_PRC_MX: l && l.MON_PRC_MX,
+        BENEFICIO: l && l.BENEFICIO,
+        ARTICULOS_PEDIDO,
       };
       // Las bonificadas no se validan: una sola fecha basta para mantener el orden por indice.
       const usar = l && !esBonificada(l) ? fechas : fechas.slice(0, 1);
@@ -627,7 +658,9 @@ const procesarPedido = async (contexto, p) => {
   const salida = { COD_ZON, NUM_PED };
 
   if (!COD_CIA || !NUM_PED) return { ...salida, ok: false, error: "COD_CIA y NUM_PED son obligatorios" };
-  const error = validarRutaCliente(contexto, COD_ZON, texto(enc.COD_CLT));
+  const error =
+    validarRutaCliente(contexto, COD_ZON, texto(enc.COD_CLT)) ||
+    (TIP_DOC === "F" ? bloqueoPotencial(contexto, texto(enc.COD_CLT), "pedidos") : null);
   if (error) return { ...salida, ok: false, error };
   if (!lineas.length) return { ...salida, ok: false, error: "El pedido no trae lineas" };
   if (enc.NUM_ITM !== undefined && Number(enc.NUM_ITM) !== lineas.length) {
@@ -685,10 +718,13 @@ const procesarPedido = async (contexto, p) => {
 
       // Solo al insertar: un reenvio de lo ya guardado sigue siendo duplicado.
       const descuento = revisarDescuento(contexto, p, NUM_PED);
+      const bonif = contexto.bonificaciones && contexto.bonificaciones.get(p);
       rechazo =
+        errorBeneficios(p, NUM_PED) ||
         descuento.rechazo ||
         errorLineasBonificadas(p, NUM_PED) ||
-        errorBonificacion(contexto.bonificaciones && contexto.bonificaciones.get(p), NUM_PED);
+        errorBonificacion(bonif, NUM_PED) ||
+        errorReferenciasBonificacion(bonif, p, NUM_PED);
       if (rechazo) return;
 
       const llave = { COD_CIA, COD_ZON, NUM_PED, TIP_DOC };
@@ -828,9 +864,11 @@ const insertarPedido = async (enc, lineas, { COD_CIA, COD_ZON, NUM_PED, TIP_DOC 
 // Cotizacion aprobada por el vendedor que sigue esperando aprobacion de descuento (no esta en
 // alFAC_ENC_PED). Si esta pendiente, se guarda la aprobacion en FR_PEDIDO_PENDIENTE (TIP_DOC 'F',
 // FEC_PED/FEC_DES nuevos): al aprobar el descuento entra directo como pedido. null = no hay pendiente.
-const aprobarCotizacionPendiente = async ({ COD_CIA, COD_ZON, NUM_PED, FEC_PED, FEC_DES }, salida, transaction) => {
+const aprobarCotizacionPendiente = async (contexto, { COD_CIA, COD_ZON, NUM_PED, FEC_PED, FEC_DES }, salida, transaction) => {
   const pend = await buscarPendiente(COD_CIA, NUM_PED, transaction);
   if (!pend || texto(pend.COD_ZON) !== COD_ZON) return null;
+  const potencial = bloqueoPotencial(contexto, texto(pend.COD_CLT), "aprobar la cotizacion como pedido");
+  if (potencial) return { ...salida, ok: false, error: potencial };
   const extra = { pendienteAprobacion: pend.ESTADO === "P", estadoAprobacion: pend.ESTADO, idAprobacion: pend.ID };
   if (pend.ESTADO === "N") {
     return {
@@ -879,13 +917,13 @@ const procesarAprobacion = async (contexto, a) => {
   try {
     return await sequelize.transaction(async (transaction) => {
       const [enc] = await sequelize.query(
-        `SELECT TIP_DOC FROM COAGRO2.erpadmin.alFAC_ENC_PED WITH (UPDLOCK)
+        `SELECT TIP_DOC, LTRIM(RTRIM(COD_CLT)) AS COD_CLT FROM COAGRO2.erpadmin.alFAC_ENC_PED WITH (UPDLOCK)
           WHERE COD_CIA = :COD_CIA AND NUM_PED = :NUM_PED AND COD_ZON = :COD_ZON`,
         { replacements: llave, type: QueryTypes.SELECT, transaction }
       );
       if (!enc) {
         // Fase 1b: puede estar esperando aprobacion de descuento (FR_PEDIDO_PENDIENTE).
-        const pend = await aprobarCotizacionPendiente({ ...llave, FEC_PED, FEC_DES }, salida, transaction);
+        const pend = await aprobarCotizacionPendiente(contexto, { ...llave, FEC_PED, FEC_DES }, salida, transaction);
         if (pend) return pend;
         return { ...salida, ok: false, error: `La cotización ${NUM_PED} no existe en la ruta ${COD_ZON}` };
       }
@@ -893,6 +931,8 @@ const procesarAprobacion = async (contexto, a) => {
       const tipo = texto(enc.TIP_DOC);
       // Ya es pedido: reenvio de la misma aprobacion.
       if (tipo === "F") return { ...salida, ok: true, duplicado: true };
+      const potencial = bloqueoPotencial(contexto, texto(enc.COD_CLT), "aprobar la cotizacion como pedido");
+      if (potencial) return { ...salida, ok: false, error: potencial };
       if (tipo !== "C") {
         return { ...salida, ok: false, error: `El documento ${NUM_PED} tiene TIP_DOC '${tipo}': solo se aprueban cotizaciones ('C')` };
       }
@@ -1069,7 +1109,7 @@ const procesarNotaCredito = async (contexto, n) => {
   const falla = (error) => ({ ...salida, ok: false, error });
 
   if (!COD_CIA || !NUM_DEV) return falla("COD_CIA y NUM_DEV son obligatorios");
-  const error = validarRutaCliente(contexto, COD_ZON, COD_CLT);
+  const error = validarRutaCliente(contexto, COD_ZON, COD_CLT) || bloqueoPotencial(contexto, COD_CLT, "notas de credito");
   if (error) return falla(error);
   if (!lineas.length) return falla("La nota de credito no trae lineas");
 
@@ -1219,7 +1259,7 @@ const procesarInventario = async (contexto, i) => {
   const falla = (error) => ({ ...salida, ok: false, error });
 
   if (!COD_CIA || !NUM_INV) return falla("COD_CIA y NUM_INV son obligatorios");
-  const error = validarRutaCliente(contexto, COD_ZON, COD_CLT);
+  const error = validarRutaCliente(contexto, COD_ZON, COD_CLT) || bloqueoPotencial(contexto, COD_CLT, "inventarios");
   if (error) return falla(error);
   if (!lineas.length) return falla("El inventario no trae lineas");
   for (const c of FECHAS_ENC_INV) if (!texto(enc[c])) return falla(`El campo ${c} es obligatorio`);
@@ -1478,7 +1518,7 @@ const procesarPromocional = async (contexto, p) => {
   const CLIENTE = texto(p.CLIENTE);
   const FECHA_SOLICITUD = texto(p.FECHA_SOLICITUD);
   const salida = { CLIENTE, FECHA_SOLICITUD };
-  const error = validarRutaCliente(contexto, RUTA, CLIENTE);
+  const error = validarRutaCliente(contexto, RUTA, CLIENTE) || bloqueoPotencial(contexto, CLIENTE, "promocionales");
   if (error) return { ...salida, ok: false, error };
   if (!texto(p.NOTAS)) return { ...salida, ok: false, error: "NOTAS es obligatorio" };
   // La app la manda a medianoche ('YYYY-MM-DD 00:00:00'); la columna es date: se toma solo el dia.
@@ -1537,6 +1577,10 @@ const procesarPromocional = async (contexto, p) => {
 //  - TIPO_CLI (CLIENTE_CIA) debe existir en erpadmin.alFAC_TIPO_CLI (COD_CIA 'COAGRO'); "" -> NULL.
 //    Se actualizan TODAS las filas CLIENTE_CIA del cliente (es un dato del cliente, no de la compania),
 //    asi /fr/sync/clientes y la validacion del descuento ven el mismo tipo sea cual sea el COD_CIA.
+//  - CORREO (CLIENTE_CIA.CORREO, varchar(200), correo para enviar las facturas): UN solo correo con
+//    formato valido; "" -> NULL. Igual que TIPO_CLI se actualizan TODAS las filas CLIENTE_CIA del
+//    cliente. OJO: CargaAlMovil lo vuelve a llenar con CINCOH.CLIENTE.RUBRO7_CLIENTE en cada carga,
+//    asi que el cambio desde la app dura hasta la siguiente carga si no se corrige tambien en Softland.
 //  - NIVEL_PRECIO debe existir en NIVEL_LISTA. NO se toca LST_PRE: en NIVEL_LISTA todos los niveles
 //    tienen LISTA 1, mientras los clientes usan LST_PRE 8; copiarla cambiaria sus precios.
 //  - DIAS_VISITA (RUTA_CLIENTE): un cliente solo tiene UN dia por ruta (misma regla que el CRUD
@@ -1586,6 +1630,8 @@ const CAMPOS_CAMBIO_CLIENTE = {
     todasLasCias: true, // es un dato del cliente, no de la compania
     existe: `SELECT 1 AS OK FROM COAGRO2.erpadmin.alFAC_TIPO_CLI WHERE COD_CIA = 'COAGRO' AND CODIGO = :valor`,
   },
+  // Correo para las facturas (CargaAlMovil lo llena con CINCOH.CLIENTE.RUBRO7_CLIENTE). "" -> NULL.
+  CORREO: { tabla: "cia", columna: "CORREO", ...textoLibre(200, "null"), formato: "correo", todasLasCias: true },
   DIA_CRE: { tabla: "cia", columna: "DIA_CRE", ...numero(0, 99999, true) },
   LIM_CRE: { tabla: "cia", columna: "LIM_CRE", ...numero(0, 1e12) },
   POR_EXC_VT: { tabla: "cia", columna: "POR_EXC_VT", ...numero(0, 100) },
@@ -1631,6 +1677,9 @@ const valorCambioCliente = async (CAMPO, def, VALOR) => {
   if (!t) {
     if (def.vacio === "requerido") return { error: `${CAMPO} es obligatorio` };
     return { valor: def.vacio === "null" ? null : "" };
+  }
+  if (def.formato === "correo" && !/^[^\s@;,]+@[^\s@;,]+\.[^\s@;,]+$/.test(t)) {
+    return { error: `${CAMPO} debe ser un correo valido (uno solo)` };
   }
   return { valor: t };
 };
@@ -1784,7 +1833,7 @@ const procesarCambioCliente = async (contexto, c) => {
       const error = await validarDivision(contexto, COD_CLT, def, v.valor, cia);
       if (error) return falla(error);
     }
-    // todasLasCias (TIPO_CLI): todas las filas del cliente; el resto, solo la de su compania.
+    // todasLasCias (TIPO_CLI, CORREO): todas las filas del cliente; el resto, solo la de su compania.
     await sequelize.query(
       `UPDATE COAGRO2.erpadmin.CLIENTE_CIA SET ${def.columna} = :valor
         WHERE COD_CLT = :COD_CLT ${def.todasLasCias ? "" : "AND COD_CIA = :COD_CIA"}`,
@@ -1812,17 +1861,221 @@ const divisionesDelEnvio = (cambios) => {
   return mapa;
 };
 
+// ---------------------------------------------------------------------------------------------------
+// Clientes potenciales: el vendedor crea en la app un cliente PROVISIONAL (aun no existe en Softland)
+// y lo deja en un dia de su ruta. Facturacion lo revisa y, ya creado en Softland, lo convierte al codigo
+// real desde la web (controllers/fr/clientePotencial.js). docs/fr-cliente-potencial.sql.
+//  - Se guarda en las mismas tablas que un cliente normal, asi /fr/sync/clientes lo manda como a los
+//    demas (con POTENCIAL 'S'): erpadmin.cliente (una fila, COD_ZON = RUTA), CLIENTE_CIA (POTENCIAL 'S';
+//    CargaAlMovil ya no borra estas filas) y RUTA_CLIENTE (RUTA + DIA, al final del dia). GPS opcional
+//    en CLIENTE_UBICACION.
+//  - COD_CLT lo genera la app: 'P' + HANDHELD + digitos (p. ej. fecha yyMMddHHmmss), max 20. Los
+//    codigos de Softland son numericos, asi que no chocan; con la handheld en el codigo no chocan
+//    entre equipos. Si ya existe como potencial: ok, duplicado (no se sobrescribe; los cambios van por
+//    cambiosCliente). Si existe como cliente normal: error.
+//  - Valores por defecto de CLIENTE_CIA = los de la mayoria de clientes que trae CargaAlMovil (COD_CIA
+//    CINCOH, contado COD_CND '1' / DIA_CRE 1, sin credito ni descuento). LST_PRE = la mas usada en
+//    CLIENTE_CIA. NIVEL_PRECIO: el que mande la app o FR_NIVEL_PRECIO_POTENCIAL (default DISTRIBUIDOR).
+//  - Los textos se validan igual que en cambiosCliente (CAMPOS_CAMBIO_CLIENTE): largo, catalogos,
+//    correo y divisiones geograficas. NOM_CLT y DIR_CLT son obligatorios.
+//  - Con un potencial solo se registran visitas, ubicaciones y cotizaciones (TIP_DOC 'C') y se editan
+//    sus datos (cambiosCliente); pedidos, aprobar cotizaciones, notas de credito, inventarios y
+//    promocionales responden ok: false (bloqueoPotencial).
+const nivelPrecioPotencial = () => texto(process.env.FR_NIVEL_PRECIO_POTENCIAL) || "DISTRIBUIDOR";
+// Campos que se validan con las mismas reglas de cambiosCliente.
+const CAMPOS_POTENCIAL_CLIENTE = ["NOM_CLT", "DIR_CLT", "ALIAS", "NIVEL_PRECIO"];
+const CAMPOS_POTENCIAL_CIA = [
+  "NOM_CTO", "NUM_TEL", "CORREO", "codActividad", "desActividad", "nomEncargadoCompras", "telEncargadoCompras",
+  "nomEncargadoPagos", "telEncargadoPagos", "TIPO_CLI",
+];
+const DIVISIONES_POTENCIAL = ["DIVISION_GEOGRAFICA1", "DIVISION_GEOGRAFICA2", "DIVISION_GEOGRAFICA3"];
+// Solo se capturan al crear (no son editables por cambiosCliente).
+const CAMPOS_POTENCIAL_EXTRA = {
+  CONTRIBUYENTE: textoLibre(20, "null"), // NIT
+  CODIGO: textoLibre(20, "null"), // NRC
+  RAZONSOCIAL: textoLibre(150, "null"),
+};
+const escaparRegex = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Proxima fecha (YYYY-MM-DD, hora del servidor) del dia de la semana DIA (1 lunes..7 domingo); hoy si coincide.
+const proximaFechaDia = (DIA) => {
+  const hoy = new Date();
+  const dias = ((DIA % 7) - hoy.getDay() + 7) % 7; // getDay: 0 domingo..6 sabado
+  const f = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() + dias);
+  const dos = (n) => String(n).padStart(2, "0");
+  return `${f.getFullYear()}-${dos(f.getMonth() + 1)}-${dos(f.getDate())}`;
+};
+
+const procesarClientePotencial = async (contexto, c) => {
+  const COD_CLT = texto(c.COD_CLT);
+  const RUTA = texto(c.RUTA);
+  const salida = { COD_CLT };
+  const falla = (error) => ({ ...salida, ok: false, error });
+
+  if (!contexto.handheld) return falla("La handheld del token no tiene codigo");
+  const formato = new RegExp(`^P${escaparRegex(contexto.handheld)}\\d{1,15}$`);
+  if (!formato.test(COD_CLT) || COD_CLT.length > 20) {
+    return falla(`COD_CLT debe ser 'P' + la handheld (${contexto.handheld}) + digitos, max 20 caracteres`);
+  }
+  if (!RUTA) return falla("RUTA es obligatoria");
+  if (!contexto.rutas.has(RUTA)) return falla(`La ruta ${RUTA} no pertenece a esta handheld`);
+  const DIA = Number(c.DIA);
+  if (!Number.isInteger(DIA) || DIA < 1 || DIA > 7) return falla("DIA debe ser un entero entre 1 (lunes) y 7 (domingo)");
+
+  try {
+    const [cia] = await sequelize.query(
+      `SELECT TOP 1 POTENCIAL FROM COAGRO2.erpadmin.CLIENTE_CIA WHERE COD_CLT = :COD_CLT`,
+      { replacements: { COD_CLT }, type: QueryTypes.SELECT }
+    );
+    if (cia && texto(cia.POTENCIAL) === "S") return { ...salida, ok: true, duplicado: true };
+    const [cli] = await sequelize.query(
+      `SELECT TOP 1 1 AS X FROM COAGRO2.erpadmin.cliente WHERE COD_CLT = :COD_CLT`,
+      { replacements: { COD_CLT }, type: QueryTypes.SELECT }
+    );
+    if (cia || cli) return falla(`El codigo ${COD_CLT} ya existe como cliente`);
+
+    // Valores validados (columna -> valor).
+    const valores = {};
+    for (const CAMPO of [...CAMPOS_POTENCIAL_CLIENTE, ...CAMPOS_POTENCIAL_CIA]) {
+      const def = CAMPOS_CAMBIO_CLIENTE[CAMPO];
+      let VALOR = c[CAMPO];
+      if (CAMPO === "NIVEL_PRECIO" && !texto(VALOR)) VALOR = nivelPrecioPotencial();
+      const v = await valorCambioCliente(CAMPO, def, VALOR);
+      if (v.error) return falla(v.error);
+      valores[def.columna] = v.valor;
+    }
+    if (!valores.DIR_CLT) return falla("DIR_CLT es obligatorio");
+    for (const [CAMPO, def] of Object.entries(CAMPOS_POTENCIAL_EXTRA)) {
+      const v = await valorCambioCliente(CAMPO, def, c[CAMPO]);
+      if (v.error) return falla(v.error);
+      valores[CAMPO] = v.valor;
+    }
+    // Divisiones: mismas reglas que cambiosCliente, con los valores de este mismo registro.
+    const divisiones = Object.fromEntries(
+      DIVISIONES_POTENCIAL.map((d) => [d, c[d] !== null && typeof c[d] === "object" ? "" : texto(c[d])])
+    );
+    const ctxDivision = { divisionesEnvio: new Map([[COD_CLT, divisiones]]) };
+    const COD_PAIS = await paisDivision(null);
+    for (const CAMPO of DIVISIONES_POTENCIAL) {
+      const def = CAMPOS_CAMBIO_CLIENTE[CAMPO];
+      const v = await valorCambioCliente(CAMPO, def, c[CAMPO]);
+      if (v.error) return falla(v.error);
+      const error = await validarDivision(ctxDivision, COD_CLT, def, v.valor, { COD_PAIS });
+      if (error) return falla(error);
+      valores[def.columna] = v.valor;
+    }
+    // SUBTIPODOC: la app maneja el codigo (como en /fr/sync/clientes); CLIENTE_CIA guarda la descripcion.
+    let SUBTIPODOC = null;
+    if (texto(c.SUBTIPODOC)) {
+      const [sub] = await sequelize.query(
+        `SELECT TOP 1 LTRIM(RTRIM(DESCRIPCION)) AS DESCRIPCION FROM COAGRO2.erpadmin.SUBTIPO_DOC
+          WHERE TIPO = 'FAC' AND SUBTIPO = :subtipo`,
+        { replacements: { subtipo: texto(c.SUBTIPODOC) }, type: QueryTypes.SELECT }
+      );
+      if (!sub) return falla(`El subtipo de documento ${texto(c.SUBTIPODOC)} no existe`);
+      SUBTIPODOC = sub.DESCRIPCION;
+    }
+    const conGps = c.LATITUD !== undefined && c.LATITUD !== null && c.LATITUD !== "" &&
+      c.LONGITUD !== undefined && c.LONGITUD !== null && c.LONGITUD !== "";
+    if (conGps && (!Number.isFinite(Number(c.LATITUD)) || !Number.isFinite(Number(c.LONGITUD)))) {
+      return falla("LATITUD y LONGITUD deben ser numeros");
+    }
+
+    let duplicado = false;
+    await sequelize.transaction(async (transaction) => {
+      // Dos envios a la vez del mismo potencial: el segundo espera y responde duplicado.
+      const [ya] = await sequelize.query(
+        `SELECT TOP 1 1 AS X FROM COAGRO2.erpadmin.CLIENTE_CIA WITH (UPDLOCK, HOLDLOCK) WHERE COD_CLT = :COD_CLT`,
+        { replacements: { COD_CLT }, type: QueryTypes.SELECT, transaction }
+      );
+      if (ya) {
+        duplicado = true;
+        return;
+      }
+      await sequelize.query(
+        `INSERT INTO COAGRO2.erpadmin.cliente
+           (COD_ZON, COD_CLT, FEC_PLN, NOM_CLT, DIR_CLT, ALIAS, TIPO_IMPUESTO, TIPO_TARIFA, PORC_TARIFA, NIVEL_PRECIO)
+         VALUES (:RUTA, :COD_CLT, :FEC_PLN, :NOM_CLT, :DIR_CLT, :ALIAS, '', '', 0, :NIVEL_PRECIO)`,
+        {
+          replacements: {
+            RUTA, COD_CLT, FEC_PLN: proximaFechaDia(DIA), NOM_CLT: valores.NOM_CLT, DIR_CLT: valores.DIR_CLT,
+            ALIAS: valores.ALIAS, NIVEL_PRECIO: valores.NIVEL_PRECIO,
+          },
+          transaction,
+        }
+      );
+      await sequelize.query(
+        `INSERT INTO COAGRO2.erpadmin.CLIENTE_CIA
+           (COD_CLT, COD_CIA, LST_PRE, IND_MON, NOM_CTO, NUM_TEL, COD_CND, DIA_CRE, SAL_CRE, LIM_CRE,
+            POR_EXC_VT, POR_EXC_CS, COD_PAIS, DIR_EMB_DEFAULT, DESCUENTO, BODEGA_CONSIGNA, MULT_MON,
+            ACEPTA_FRACCIONES, TIPO_CONTRIBUYENTE, CONTRIBUYENTE, DIVISION_GEOGRAFICA1, DIVISION_GEOGRAFICA2,
+            REGIMEN_TRIB, LOCALIZACION_CONSIGNA, CODIGO, RAZONSOCIAL, USA_MONTO_TOPE, MONTO_TOPE,
+            CATEGORIA_TIPO_NIT, SUBTIPODOC, division_geografica3, codActividad, desActividad,
+            nomEncargadoCompras, telEncargadoCompras, nomEncargadoPagos, telEncargadoPagos,
+            doc_pro, TIPO_CLI, CORREO, POTENCIAL)
+         SELECT :COD_CLT, 'CINCOH',
+                ISNULL((SELECT TOP 1 LST_PRE FROM COAGRO2.erpadmin.CLIENTE_CIA
+                         WHERE ISNULL(POTENCIAL, 'N') <> 'S' GROUP BY LST_PRE ORDER BY COUNT(*) DESC), 0),
+                'L', :NOM_CTO, :NUM_TEL, '1', 1, 0, 0,
+                0, 0, :COD_PAIS, 'ND', 0, 'BCE', 'N',
+                'N', 'F', :CONTRIBUYENTE, :D1, :D2,
+                '', '', :CODIGO, :RAZONSOCIAL, '', 0,
+                '', :SUBTIPODOC, :D3, :codActividad, :desActividad,
+                :nomEncargadoCompras, :telEncargadoCompras, :nomEncargadoPagos, :telEncargadoPagos,
+                'S', :TIPO_CLI, :CORREO, 'S'`,
+        {
+          replacements: {
+            COD_CLT, COD_PAIS, SUBTIPODOC,
+            NOM_CTO: valores.NOM_CTO, NUM_TEL: valores.NUM_TEL,
+            CONTRIBUYENTE: valores.CONTRIBUYENTE, CODIGO: valores.CODIGO, RAZONSOCIAL: valores.RAZONSOCIAL,
+            D1: valores.DIVISION_GEOGRAFICA1, D2: valores.DIVISION_GEOGRAFICA2, D3: valores.division_geografica3,
+            codActividad: valores.codActividad, desActividad: valores.desActividad,
+            nomEncargadoCompras: valores.nomEncargadoCompras, telEncargadoCompras: valores.telEncargadoCompras,
+            nomEncargadoPagos: valores.nomEncargadoPagos, telEncargadoPagos: valores.telEncargadoPagos,
+            TIPO_CLI: valores.TIPO_CLI, CORREO: valores.CORREO,
+          },
+          transaction,
+        }
+      );
+      await sequelize.query(
+        `INSERT INTO COAGRO2.erpadmin.RUTA_CLIENTE (RUTA, CLIENTE, DIA, ORDEN)
+         SELECT :RUTA, :COD_CLT, :DIA, ISNULL(MAX(ORDEN), 0) + 1
+           FROM COAGRO2.erpadmin.RUTA_CLIENTE WITH (UPDLOCK, HOLDLOCK)
+          WHERE RUTA = :RUTA AND DIA = :DIA`,
+        { replacements: { RUTA, COD_CLT, DIA }, transaction }
+      );
+      if (conGps) {
+        await guardarUbicacion(
+          { RUTA, CLIENTE: COD_CLT, LATITUD: Number(c.LATITUD), LONGITUD: Number(c.LONGITUD), ALTITUD: c.ALTITUD },
+          { transaction }
+        );
+      }
+    });
+    if (duplicado) return { ...salida, ok: true, duplicado: true };
+
+    // Las visitas y cotizaciones del mismo envio ya lo encuentran.
+    contexto.asignaciones.add(`${RUTA}|${COD_CLT}`);
+    contexto.clientesDeLaHandheld.add(COD_CLT);
+    contexto.potenciales.add(COD_CLT);
+    return { ...salida, ok: true };
+  } catch (e) {
+    console.log(e);
+    return falla(mensajeError(e));
+  }
+};
+
 const postSyncEnviar = async (req, res) => {
   try {
     const body = req.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return res.send({ result: {}, success: false, errors: ["El cuerpo debe ser un objeto JSON"] });
     }
-    for (const k of ["ubicaciones", "visitas", "pedidos", "aprobaciones", "notasCredito", "inventarios", "depositos", "promocionales", "consecutivos", "cambiosCliente"]) {
+    for (const k of ["clientesPotenciales", "ubicaciones", "visitas", "pedidos", "aprobaciones", "notasCredito", "inventarios", "depositos", "promocionales", "consecutivos", "cambiosCliente"]) {
       if (body[k] !== undefined && body[k] !== null && !Array.isArray(body[k])) {
         return res.send({ result: {}, success: false, errors: [`${k} debe ser un arreglo`] });
       }
     }
+    const clientesPotenciales = body.clientesPotenciales || [];
     const ubicaciones = body.ubicaciones || [];
     const visitas = body.visitas || [];
     const pedidos = body.pedidos || [];
@@ -1854,6 +2107,14 @@ const postSyncEnviar = async (req, res) => {
         type: QueryTypes.SELECT,
       })
     );
+    // Clientes potenciales de las rutas de la handheld (los que se creen en este envio se agregan al procesarlos).
+    const potenciales = await sequelize.query(
+      `SELECT DISTINCT LTRIM(RTRIM(CC.COD_CLT)) AS COD_CLT
+         FROM COAGRO2.erpadmin.CLIENTE_CIA CC
+         JOIN COAGRO2.erpadmin.RUTA_CLIENTE RC ON RC.CLIENTE = CC.COD_CLT
+        WHERE CC.POTENCIAL = 'S' AND RC.RUTA IN (:rutas)`,
+      { replacements: { rutas: req.mobile.codigosRuta }, type: QueryTypes.SELECT }
+    );
     const cuentasBanco = depositos.length
       ? await sequelize.query(`SELECT COD_CIA, COD_BCO, CTA_BCO FROM COAGRO2.erpadmin.alCXC_CTA_BCO`, {
           type: QueryTypes.SELECT,
@@ -1868,6 +2129,7 @@ const postSyncEnviar = async (req, res) => {
       rutas: new Set(req.mobile.codigosRuta),
       asignaciones: new Set(asignaciones.map((a) => `${texto(a.RUTA)}|${texto(a.CLIENTE)}`)),
       clientesDeLaHandheld: new Set(asignaciones.map((a) => texto(a.CLIENTE))),
+      potenciales: new Set(potenciales.map((p) => texto(p.COD_CLT))),
       articulos: new Set(articulos.map((a) => texto(a.COD_ART))),
       // FACTOR_VENTA por articulo, para pasar CNT_MAX + CNT_MIN a unidades de la factura (notas de credito).
       factorVenta: new Map(articulos.map((a) => [texto(a.COD_ART), Number(a.FACTOR_VENTA) || 0])),
@@ -1886,9 +2148,11 @@ const postSyncEnviar = async (req, res) => {
       bonificaciones: pedidos.some(pedidoConBonificacion) ? await calcularBonificacionesPermitidas(pedidos) : null,
     };
 
-    // Orden: ubicaciones, visitas, pedidos, aprobaciones, notasCredito, inventarios, depositos,
-    // promocionales, consecutivos, cambiosCliente.
+    // Orden: clientesPotenciales (primero: las visitas y cotizaciones del mismo envio ya los encuentran),
+    // ubicaciones, visitas, pedidos, aprobaciones, notasCredito, inventarios, depositos, promocionales,
+    // consecutivos, cambiosCliente.
     const result = {
+      clientesPotenciales: [],
       ubicaciones: [],
       visitas: [],
       pedidos: [],
@@ -1900,6 +2164,7 @@ const postSyncEnviar = async (req, res) => {
       consecutivos: [],
       cambiosCliente: [],
     };
+    for (const c of clientesPotenciales) result.clientesPotenciales.push(await procesarClientePotencial(contexto, c || {}));
     for (const u of ubicaciones) result.ubicaciones.push(await procesarUbicacion(contexto, u || {}));
     for (const v of visitas) result.visitas.push(await procesarVisita(contexto, v || {}));
     for (const p of pedidos) result.pedidos.push(await procesarPedido(contexto, p || {}));

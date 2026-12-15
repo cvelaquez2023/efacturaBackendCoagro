@@ -42,6 +42,7 @@
 const { QueryTypes, Op } = require("sequelize");
 const { sequelize } = require("../config/mssql");
 const { cargarPreciosLista, precioListaDe } = require("./precioListaFr");
+const { permitePromo, topePromo, compararCodigo } = require("./beneficioFr");
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
@@ -83,6 +84,31 @@ const cumpleCantidad = (regla, cantidad) => {
   return min === null || cantidad >= min;
 };
 
+// Promociones D y B cuentan por FAMILIA: la cantidad que se compara con CANTIDAD_MIN (y con la que se
+// calculan las veces del regalo) es la suma de todas las lineas del pedido cuyo articulo entra en
+// cualquiera de los productos de la promocion (ej. 1 Credelio 100 ml + 1 de 200 ml = 2). P no.
+const cuentaPorFamilia = (promo) => ["D", "B"].includes(txt(promo.TIPO));
+
+/**
+ * Cantidad de la familia de cada promocion D/B en un pedido.
+ * @param {object[]} promociones  filas de FR_PROMOCION con `productos`
+ * @param {Array<{ articulo: { articulo, linea, descripcion }, cantidad: number }>} items  lo vendido,
+ *   una entrada por articulo (o por linea: se suman igual)
+ * @returns {Map<any, number>} PROMOCION ID -> unidades
+ */
+const cantidadesPorPromocion = (promociones, items) => {
+  const mapa = new Map();
+  for (const p of promociones || []) {
+    if (!cuentaPorFamilia(p)) continue;
+    let total = 0;
+    for (const it of items || []) {
+      if ((p.productos || []).some((prod) => aplicaAlArticulo(prod, it.articulo))) total += Number(it.cantidad) || 0;
+    }
+    mapa.set(p.ID, total);
+  }
+  return mapa;
+};
+
 // ¿La promocion va dirigida a este cliente? destinos: [{ TIPO, VALOR }]
 const aplicaDestino = (promo, { cliente, rutas, tipoCliente }) => {
   const destino = txt(promo.DESTINO);
@@ -107,6 +133,8 @@ const aplicaDestino = (promo, { cliente, rutas, tipoCliente }) => {
  * @param {string} [p.tipoCliente]
  * @param {object[]} [p.condiciones]   filas de FR_CONDICION_CLIENTE del cliente
  * @param {object[]} [p.promociones]   filas de FR_PROMOCION con `productos` y `destinos`
+ * @param {Map} [p.cantidadesPromocion] PROMOCION ID -> cantidad de la familia en el pedido
+ *   (cantidadesPorPromocion). Promos D/B usan esa cantidad; sin el mapa, solo `cantidad`.
  */
 const calcularPrecio = ({
   precioBase,
@@ -118,6 +146,7 @@ const calcularPrecio = ({
   tipoCliente,
   condiciones = [],
   promociones = [],
+  cantidadesPromocion = null,
 }) => {
   const base = num(precioBase);
   const candidatas = [];
@@ -169,9 +198,15 @@ const calcularPrecio = ({
     if (txt(p.ACTIVA) !== "S" || !esVigente(p, fecha)) continue;
     if (!aplicaDestino(p, { cliente, rutas, tipoCliente })) continue;
 
+    // D y B: cantidad de la familia (todas las presentaciones de la promocion en el pedido); sin
+    // cantidadesPromocion, solo la de este articulo.
+    const cantPromo =
+      cuentaPorFamilia(p) && cantidadesPromocion && cantidadesPromocion.has(p.ID)
+        ? cantidadesPromocion.get(p.ID)
+        : cantidad;
     let bonificada = false; // una bonificacion por promocion aunque varios productos coincidan
     for (const prod of p.productos || []) {
-      if (!aplicaAlArticulo(prod, articulo) || !cumpleCantidad(prod, cantidad)) continue;
+      if (!aplicaAlArticulo(prod, articulo) || !cumpleCantidad(prod, cantPromo)) continue;
 
       const tipo = txt(p.TIPO);
       // D descuento y B con descuento (bonificacion + descuento): el % compite con las demas reglas.
@@ -183,10 +218,11 @@ const calcularPrecio = ({
         agregar("PROMOCION", p.ID, `${p.TITULO}: precio especial`, num(prod.PRECIO_ESPECIAL));
       }
       if (tipo === "B" && !bonificada) {
-        // Proporcional y por producto: por cada CANTIDAD_MIN unidades de ESTE articulo se regala
-        // CANTIDAD de cada articulo de FR_PROMOCION_BONIFICADO (uno o varios).
+        // Proporcional y por familia: por cada CANTIDAD_MIN unidades de la familia (mezclando
+        // presentaciones) se regala CANTIDAD de cada articulo de FR_PROMOCION_BONIFICADO (uno o varios).
+        // La bonificacion es de la PROMOCION: quien evalua varios articulos la cuenta una sola vez.
         const porCada = num(prod.CANTIDAD_MIN);
-        const veces = porCada ? Math.floor(cantidad / porCada) : 0;
+        const veces = porCada ? Math.floor(cantPromo / porCada) : 0;
         if (veces < 1) continue;
         bonificada = true;
         bonificaciones.push({
@@ -229,6 +265,90 @@ const calcularPrecio = ({
     candidatas,
     bonificaciones,
   };
+};
+
+/**
+ * Bonificaciones de un PEDIDO (promociones B). Con reparto, las promociones se reparten las unidades
+ * vendidas: cada unidad cuenta para UNA sola promocion. Asi "por cada 2 Credelio -> 1 Drontal" (1113)
+ * y "por cada 1 Credelio -> 1 Asuntol" (1114) dan 3 Credelio = 1 Drontal + 1 Asuntol (no 1 + 3).
+ *
+ *   1) Promos B ACTIVA 'S', vigentes en `fecha`, dirigidas (aplicaDestino) y con al menos un
+ *      FR_PROMOCION_BONIFICADO. porCada = el mayor CANTIDAD_MIN de sus productos; sin porCada > 0 no cuenta.
+ *   2) Orden: porCada de mayor a menor; empate, ID menor primero.
+ *   3) Lo que queda empieza en las unidades vendidas de cada item. Por promocion: familia = lo que queda
+ *      de los items que entran en algun producto (ALCANCE A/L/T) y cuyo BENEFICIO la permite; veces =
+ *      floor(familia / porCada), con el tope de BENEFICIO ('promo:ID*N': la suma de los N de los items de
+ *      la familia; si alguno de ellos no tiene tope, no hay tope). Regalo = CANTIDAD * veces de cada
+ *      bonificado. Se consumen veces * porCada unidades en orden ascendente de codigo (numerico si ambos
+ *      son numeros), vaciando uno antes del siguiente. Lo que sobra pasa a la siguiente promocion.
+ *   Sin reparto (reparto: false) cada promocion usa su familia completa (no se consume nada).
+ *
+ * La app debe hacer EXACTAMENTE lo mismo (mismo orden y misma forma de consumir).
+ * @param {Array<{ articulo: { articulo, linea, descripcion }, cantidad: number, beneficio?: object|null }>} items
+ *   uno por articulo + BENEFICIO (beneficio interpretado con utils/beneficioFr.js -> leerBeneficio)
+ * @returns {Array<{ promocionId, titulo, porCada, veces, familia: string[], articulos: [{ articulo, cantidadPorVez, cantidad }] }>}
+ *   familia = codigos de los articulos vendidos que entran en la promocion (para COD_ART_RFR).
+ */
+const bonificacionesPedido = ({
+  items = [],
+  promociones = [],
+  fecha = hoyISO(),
+  cliente,
+  rutas = [],
+  tipoCliente,
+  reparto = true,
+}) => {
+  const EPS = 1e-9;
+  const candidatas = [];
+  for (const p of promociones) {
+    if (txt(p.TIPO) !== "B" || txt(p.ACTIVA) !== "S" || !esVigente(p, fecha)) continue;
+    if (!(p.bonificados || []).length) continue;
+    if (!aplicaDestino(p, { cliente, rutas, tipoCliente })) continue;
+    const minimos = (p.productos || []).map((x) => num(x.CANTIDAD_MIN)).filter((m) => m > 0);
+    if (!minimos.length) continue;
+    candidatas.push({ p, porCada: Math.max(...minimos) });
+  }
+  candidatas.sort((a, b) => b.porCada - a.porCada || Number(a.p.ID) - Number(b.p.ID));
+
+  const pool = items
+    .map((it) => ({ articulo: it.articulo, beneficio: it.beneficio || null, restante: Number(it.cantidad) || 0 }))
+    .filter((it) => it.restante > 0)
+    .sort((a, b) => compararCodigo(a.articulo.articulo, b.articulo.articulo));
+
+  const salida = [];
+  for (const { p, porCada } of candidatas) {
+    const entra = pool.filter(
+      (it) => permitePromo(it.beneficio, p.ID) && (p.productos || []).some((prod) => aplicaAlArticulo(prod, it.articulo))
+    );
+    const familia = entra.filter((it) => it.restante > EPS);
+    const total = familia.reduce((s, it) => s + it.restante, 0);
+    let veces = Math.floor(total / porCada + EPS);
+    const topes = familia.map((it) => topePromo(it.beneficio, p.ID));
+    if (topes.length && topes.every((t) => t !== null)) veces = Math.min(veces, topes.reduce((s, t) => s + t, 0));
+    if (veces < 1) continue;
+    if (reparto) {
+      let consumir = veces * porCada;
+      for (const it of familia) {
+        if (consumir <= EPS) break;
+        const q = Math.min(it.restante, consumir);
+        it.restante -= q;
+        consumir -= q;
+      }
+    }
+    salida.push({
+      promocionId: p.ID,
+      titulo: p.TITULO,
+      porCada,
+      veces,
+      familia: [...new Set(entra.map((it) => txt(it.articulo.articulo).toUpperCase()))],
+      articulos: (p.bonificados || []).map((b) => ({
+        articulo: txt(b.ARTICULO),
+        cantidadPorVez: num(b.CANTIDAD),
+        cantidad: num(b.CANTIDAD) * veces,
+      })),
+    });
+  }
+  return salida;
 };
 
 /**
@@ -338,6 +458,9 @@ const obtenerPrecioVigente = async ({
 
 module.exports = {
   calcularPrecio,
+  cantidadesPorPromocion,
+  cuentaPorFamilia,
+  bonificacionesPedido,
   obtenerPrecioVigente,
   aplicaAlArticulo,
   aplicaDestino,

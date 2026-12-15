@@ -32,6 +32,9 @@
 //         Productos que incluyen el articulo. D y P: cantidad >= CANTIDAD_MIN (null = 0),
 //         % = el mayor entre DESCUENTO y (1 - PRECIO_ESPECIAL / lista) * 100, en 0-100.
 //         B con DESCUENTO: solo si CANTIDAD_MIN > 0 y cantidad >= CANTIDAD_MIN, % = DESCUENTO.
+//         D y B cuentan por FAMILIA: la cantidad es la suma de todos los articulos del pedido que entran
+//         en algun producto de la promocion (ARTICULOS_PEDIDO de la linea; se pueden mezclar
+//         presentaciones). Sin ARTICULOS_PEDIDO, solo la de la linea. P usa la de la linea.
 //      C) Las condiciones de arriba: DESCUENTO_MAX y, con PRECIO_ESPECIAL (cualquier alcance),
 //         round4((1 - round2(PRECIO_ESPECIAL) / lista) * 100), solo si round2(PRECIO_ESPECIAL) <
 //         round2(lista) y el % > 0.
@@ -46,6 +49,11 @@
 //   0.01 -> tope = maxDesc. Si no, se valida con el tope normal (la app manda la lista cuando no gana
 //   el especial). El precio (MON_PRC_MX = lista o especial) lo revisa syncEnviar.js.
 //
+// BENEFICIO de la linea (opcional, utils/beneficioFr.js) limita las fuentes: 'cliente' solo DESCUENTO_CLIART
+// (y CLIENTE_CIA.DESCUENTO si no hay); 'condicion' solo FR_CONDICION_CLIENTE (con su precio especial);
+// 'promo:...' solo esas promociones; 'ninguno' nada (tope 0, sin precio especial). CLIENTE_CIA.DESCUENTO
+// queda como respaldo salvo con 'ninguno'. La familia (ARTICULOS_PEDIDO) cuenta todas las lineas.
+//
 // Origen (Fase 3, efectividad de promociones; no cambia ningun calculo): cada linea devuelve `origen` =
 // la fuente que da su tope: { TIPO: 'PROMOCION'|'CONDICION'|'DESCUENTO_CLIART'|'CLIENTE', ID } (ID de
 // FR_PROMOCION / FR_CONDICION_CLIENTE; null en DESCUENTO_CLIART y CLIENTE = CLIENTE_CIA.DESCUENTO). Con
@@ -58,6 +66,7 @@
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../config/mssql");
 const { cargarPreciosLista, precioListaDe } = require("./precioListaFr");
+const { beneficioDe, permitePromo, permiteCondicion, permiteCliente, permiteGeneral } = require("./beneficioFr");
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const norm = (v) => txt(v).toUpperCase();
@@ -130,7 +139,9 @@ const porcentajeProductoPromocion = (tipo, prod, cantidad, lista) => {
 
 /**
  * Calcula precio y tope de cada linea.
- * @param {Array<{ COD_CIA, COD_ZON, COD_CLT, FEC_PED, NIVEL_PRECIO, MONEDA, COD_ART, CNT_MAX, CNT_MIN, MON_PRC_MX }>} lineas
+ * @param {Array<{ COD_CIA, COD_ZON, COD_CLT, FEC_PED, NIVEL_PRECIO, MONEDA, COD_ART, CNT_MAX, CNT_MIN, MON_PRC_MX, ARTICULOS_PEDIDO? }>} lineas
+ *   ARTICULOS_PEDIDO (opcional): [{ COD_ART, CNT_MAX, CNT_MIN }] lo vendido en todo el pedido por articulo
+ *   (el MISMO arreglo en todas las lineas del pedido), para las promociones por familia.
  * @returns {Promise<Array<{ tope, cantidad, precioLinea, precioLista, especial, precioEspecial, maxDesc }>>}
  *   en el mismo orden que `lineas`. precioLista null = el articulo no tiene precio en el nivel.
  */
@@ -274,6 +285,27 @@ const calcularTopesDescuento = async (lineas) => {
       return (t === "C" && v === cliente) || (t === "R" && v === ruta) || (t === "K" && !!tipoCli && v === tipoCli);
     });
 
+  const cantidadArticulo = (art, cntMax, cntMin) => {
+    const factor = numero(art.FACTOR_VENTA);
+    return (numero(cntMax) || 0) + (factor > 1 ? (numero(cntMin) || 0) / factor : 0);
+  };
+  // Cantidad de la familia de una promocion D/B en un pedido, memorizada por ARTICULOS_PEDIDO.
+  const familias = new WeakMap();
+  const cantidadFamilia = (articulosPedido, p) => {
+    if (!familias.has(articulosPedido)) familias.set(articulosPedido, new Map());
+    const memo = familias.get(articulosPedido);
+    if (!memo.has(p.ID)) {
+      const prods = productosDe.get(p.ID) || [];
+      let total = 0;
+      for (const a of articulosPedido) {
+        const art = articuloDe.get(norm(a.COD_ART)) || { COD_ART: a.COD_ART };
+        if (prods.some((prod) => productoIncluye(prod, art))) total += cantidadArticulo(art, a.CNT_MAX, a.CNT_MIN);
+      }
+      memo.set(p.ID, total);
+    }
+    return memo.get(p.ID);
+  };
+
   return lineas.map((l) => {
     const codArt = norm(l.COD_ART);
     const cliente = norm(l.COD_CLT);
@@ -281,8 +313,8 @@ const calcularTopesDescuento = async (lineas) => {
     const fecha = txt(l.FEC_PED).slice(0, 10);
     const enviado = numero(l.MON_PRC_MX);
     const art = articuloDe.get(codArt) || { COD_ART: l.COD_ART };
-    const factor = numero(art.FACTOR_VENTA);
-    const cantidad = (numero(l.CNT_MAX) || 0) + (factor > 1 ? (numero(l.CNT_MIN) || 0) / factor : 0);
+    const cantidad = cantidadArticulo(art, l.CNT_MAX, l.CNT_MIN);
+    const beneficio = beneficioDe(l);
 
     const nivel = nivelDe(l);
     const precioLista = precioListaDe(preciosLista, { articulo: codArt, nivel, moneda: l.MONEDA, fecha });
@@ -311,7 +343,7 @@ const calcularTopesDescuento = async (lineas) => {
 
     if (cantidad > 0) {
       // Condiciones del cliente que aplican (puntos 1, 2 y 4.C).
-      for (const c of condicionesDe.get(cliente) || []) {
+      for (const c of permiteCondicion(beneficio) ? condicionesDe.get(cliente) || [] : []) {
         if (!vigente(c, fecha) || !productoIncluye(c, art)) continue;
         const min = numero(c.CANTIDAD_MIN);
         if (Number.isFinite(min) && cantidad < min) continue;
@@ -334,7 +366,7 @@ const calcularTopesDescuento = async (lineas) => {
         }
       }
       // A) Descuento del cliente por articulo.
-      for (const d of descuentosDe.get(`${cliente}|${codArt}`) || []) {
+      for (const d of permiteCliente(beneficio) ? descuentosDe.get(`${cliente}|${codArt}`) || [] : []) {
         if (d.FECHA_INICIO > fecha || d.FECHA_FIN < fecha) continue;
         if (cantidad < d.CANT_MIN || cantidad > d.CANT_MAX) continue;
         subir(d.MONTO, { TIPO: "DESCUENTO_CLIART", ID: null });
@@ -342,10 +374,13 @@ const calcularTopesDescuento = async (lineas) => {
       // B) Promociones dirigidas al cliente (T, C, R, K).
       const tipoCli = tipoDe.get(cliente) || "";
       for (const p of promociones) {
-        if (!vigente(p, fecha) || !dirigida(p, cliente, ruta, tipoCli)) continue;
+        if (!vigente(p, fecha) || !dirigida(p, cliente, ruta, tipoCli) || !permitePromo(beneficio, p.ID)) continue;
+        const tipoPromo = norm(p.TIPO);
+        const porFamilia = (tipoPromo === "D" || tipoPromo === "B") && Array.isArray(l.ARTICULOS_PEDIDO);
+        const cantPromo = porFamilia ? cantidadFamilia(l.ARTICULOS_PEDIDO, p) : cantidad;
         for (const prod of productosDe.get(p.ID) || []) {
           if (!productoIncluye(prod, art)) continue;
-          const porc = porcentajeProductoPromocion(norm(p.TIPO), prod, cantidad, lista);
+          const porc = porcentajeProductoPromocion(tipoPromo, prod, cantPromo, lista);
           if (porc !== null) subir(porc, { TIPO: "PROMOCION", ID: p.ID });
         }
       }
@@ -354,7 +389,7 @@ const calcularTopesDescuento = async (lineas) => {
     const minimoEspecial = especial !== null ? round2(especial * (1 - maxDesc / 100)) : null;
     const minimoNormal = lista * (1 - (topeNormal || 0) / 100);
     const ganaEspecial = especial !== null && minimoEspecial <= minimoNormal + TOLERANCIA_MINIMO;
-    const general = descuentoCliente.get(`${cliente}|${norm(l.COD_CIA)}`);
+    const general = permiteGeneral(beneficio) ? descuentoCliente.get(`${cliente}|${norm(l.COD_CIA)}`) : undefined;
     const topeLista = topeNormal !== null ? topeNormal : Number.isFinite(general) ? general : 0;
 
     // Validacion: se toma el tope segun el precio que mando la app (especial o lista).

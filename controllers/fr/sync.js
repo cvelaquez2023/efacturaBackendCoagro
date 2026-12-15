@@ -20,7 +20,7 @@
 //                     DESGLOSE, TIPO_IMPUESTO, TIPO_TARIFA, PORC_TARIFA,
 //                     NIVEL_PRECIO, ALIAS,                           -> CLIENTE
 //                     COD_CIA, LST_PRE, IND_MON, NOM_CTO, ...,
-//                     SUBTIPODOC, TIPO_CLI }],                       -> CLIENTE_CIA (mismo objeto)
+//                     SUBTIPODOC, TIPO_CLI, CORREO, POTENCIAL }],    -> CLIENTE_CIA (mismo objeto)
 //     rutaOrden:   [{ RUTA, CLIENTE, DIA, ORDEN }],                 -> alFAC_RUTA_ORDEN
 //     ubicaciones: [],                                              -> CLIENTE_UBICACION (sin fuente)
 //     efectividades: [{ EFECT_VISITA, DESCRIPCION }]                -> EFECT_VISITA_RT (estados de visita)
@@ -56,6 +56,10 @@
 //  - NIVEL_PRECIO del cliente sale de erpadmin.cliente.NIVEL_PRECIO (nombre del nivel, tal cual).
 //  - ALIAS (nombre comercial) sale de erpadmin.cliente.ALIAS, con trim; null si esta vacio. No se lee
 //    CINCOH.CLIENTE.ALIAS: se llena desde la app (cambiosCliente, CAMPO 'ALIAS').
+//  - CORREO (correo para enviar las facturas) sale de CLIENTE_CIA.CORREO, que CargaAlMovil llena con
+//    CINCOH.CLIENTE.RUBRO7_CLIENTE (no con E_MAIL); null si el cliente no tiene. docs/fr-cliente-correo.sql.
+//  - POTENCIAL 'S' = cliente potencial creado en la app (clientesPotenciales de /fr/sync/enviar), aun no
+//    existe en Softland: solo visitas y cotizaciones. null = cliente normal. docs/fr-cliente-potencial.sql.
 //  - tiposCliente, nivelesPrecio, subtiposDoc, paises, divisiones1/2/3, condicionesPago y
 //    actividadesComerciales son catálogos completos (no dependen de la ruta) y salen tal cual de
 //    sus tablas. Los usa la pantalla de pedido (país, región, condición de pago, actividad).
@@ -82,7 +86,10 @@ const CAMPOS_CLIENTE_CIA = `COD_CLT, COD_CIA, LST_PRE, IND_MON, NOM_CTO, NUM_TEL
   RAZONSOCIAL, USA_MONTO_TOPE, MONTO_TOPE, CATEGORIA_TIPO_NIT,
   division_geografica3 AS DIVISION_GEOGRAFICA3, codActividad, desActividad,
   nomEncargadoCompras, telEncargadoCompras, nomEncargadoPagos, telEncargadoPagos,
-  TIPO_CLI`;
+  TIPO_CLI, CORREO, POTENCIAL`;
+// OJO: cada columna se separa por coma para ponerle "CC." (CAMPOS_CLIENTE_CIA_CC): aqui no van
+// expresiones con comas (NULLIF, ISNULL...), solo columnas o "columna AS ALIAS".
+// POTENCIAL es char(1): 'S' o NULL.
 
 // SQL Server limita los parametros por consulta (~2100): las listas largas se consultan por lotes.
 const porLotes = async (lista, consulta, tamano = 500) => {
