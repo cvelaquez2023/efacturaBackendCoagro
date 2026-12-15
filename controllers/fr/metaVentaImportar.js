@@ -9,6 +9,17 @@ const {
   vendedorErpModel,
   articuloErpModel,
 } = require("../../models");
+const { advertenciasLiderEquipo } = require("../../utils/equipoMetas");
+
+// Aviso de la opcion C (lider de la meta vs equipo del vendedor): nunca bloquea ni rompe la importacion.
+const avisosEquipo = async (metas) => {
+  try {
+    return await advertenciasLiderEquipo(metas);
+  } catch (error) {
+    console.log("No se pudo comparar las metas con los equipos:", error.message);
+    return [];
+  }
+};
 
 /**
  * POST /fr/metaVentaProducto/importar[?validar=true]
@@ -24,6 +35,8 @@ const {
  * - Reemplazo por periodo: por cada Anio/Mes/Vendedor del archivo se borran
  *   sus metas actuales y se insertan las del Excel (una transaccion).
  * - Incentivo vacio -> 0. Minimo vacio -> MetaUnidades.
+ * - advertenciasEquipo (opcion C, utils/equipoMetas.js): avisos, NO errores, cuando el lider de la
+ *   meta no es el del equipo del vendedor en ese mes. Se importa igual; resumen.advertenciasEquipo = cuantos.
  * - ?validar=true: solo convierte y valida, no toca la BD.
  */
 
@@ -400,6 +413,9 @@ const importarMetasVenta = async (req, res) => {
       });
     }
 
+    const advertenciasEquipo = await avisosEquipo(metas);
+    resumen.advertenciasEquipo = advertenciasEquipo.length;
+
     if (soloValidar) {
       resumen.metasExistentesAReemplazar = await contarExistentes(periodos);
       return res.send({
@@ -407,6 +423,7 @@ const importarMetasVenta = async (req, res) => {
           resumen,
           mensaje: mensajeProveedores(proveedoresNuevos, "Se crearan"),
           proveedoresNuevos,
+          advertenciasEquipo,
           periodos,
           metas,
         },
@@ -462,6 +479,7 @@ const importarMetasVenta = async (req, res) => {
           resumen: { ...resumen, insertadas: registros.length, reemplazadas },
           mensaje: mensajeProveedores(proveedoresNuevos, "Se crearon"),
           proveedoresNuevos,
+          advertenciasEquipo,
           periodos,
         },
         success: true,

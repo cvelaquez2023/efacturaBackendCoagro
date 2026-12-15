@@ -29,7 +29,6 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const sharp = require("sharp");
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 
@@ -73,8 +72,28 @@ const partesDeHandheld = (numDep, handheld, ctaBco) =>
 const handheldDe = (req) => texto(req.mobile && req.mobile.handheld && req.mobile.handheld.HANDHELD);
 
 // Lo que se guarda en disco: la imagen reducida en JPEG o el PDF tal cual.
+// sharp se carga hasta que se procesa una imagen: si falta (npm install sin correr)
+// o el Node es menor a 20.9, solo falla la subida de comprobantes y no todo el backend.
+let sharpCargado;
+const cargarSharp = () => {
+  if (!sharpCargado) {
+    try {
+      sharpCargado = require("sharp");
+    } catch (e) {
+      const err = new Error(
+        "El servidor no puede procesar imagenes (falta la libreria sharp o Node es menor a 20.9). Avise a sistemas."
+      );
+      err.sharpFaltante = true;
+      err.cause = e;
+      throw err;
+    }
+  }
+  return sharpCargado;
+};
+
 const prepararArchivo = async (file) => {
   if (file.tipo === "pdf") return { buffer: file.buffer, tipo: "pdf" };
+  const sharp = cargarSharp();
   const buffer = await sharp(file.buffer)
     .rotate() // respeta la orientacion de la camara antes de quitar el EXIF
     .resize({ width: LADO_MAX, height: LADO_MAX, fit: "inside", withoutEnlargement: true })
@@ -161,8 +180,8 @@ const postComprobanteMovil = async (req, res) => {
     try {
       preparado = await prepararArchivo(req.file);
     } catch (e) {
-      console.log(e);
-      return error(res, "No se pudo leer la imagen del comprobante");
+      console.log(e.sharpFaltante ? e.cause : e);
+      return error(res, e.sharpFaltante ? e.message : "No se pudo leer la imagen del comprobante");
     }
     nuevo = escribirArchivo(preparado.buffer, preparado.tipo);
 

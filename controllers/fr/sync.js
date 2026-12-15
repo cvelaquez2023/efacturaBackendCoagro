@@ -20,7 +20,7 @@
 //                     DESGLOSE, TIPO_IMPUESTO, TIPO_TARIFA, PORC_TARIFA,
 //                     NIVEL_PRECIO, ALIAS,                           -> CLIENTE
 //                     COD_CIA, LST_PRE, IND_MON, NOM_CTO, ...,
-//                     SUBTIPODOC, TIPO_CLI }],                       -> CLIENTE_CIA (mismo objeto)
+//                     SUBTIPODOC, TIPO_CLI, CORREO, POTENCIAL }],    -> CLIENTE_CIA (mismo objeto)
 //     rutaOrden:   [{ RUTA, CLIENTE, DIA, ORDEN }],                 -> alFAC_RUTA_ORDEN
 //     ubicaciones: [],                                              -> CLIENTE_UBICACION (sin fuente)
 //     efectividades: [{ EFECT_VISITA, DESCRIPCION }]                -> EFECT_VISITA_RT (estados de visita)
@@ -56,6 +56,10 @@
 //  - NIVEL_PRECIO del cliente sale de erpadmin.cliente.NIVEL_PRECIO (nombre del nivel, tal cual).
 //  - ALIAS (nombre comercial) sale de erpadmin.cliente.ALIAS, con trim; null si esta vacio. No se lee
 //    CINCOH.CLIENTE.ALIAS: se llena desde la app (cambiosCliente, CAMPO 'ALIAS').
+//  - CORREO (correo para enviar las facturas) sale de CLIENTE_CIA.CORREO, que CargaAlMovil llena con
+//    CINCOH.CLIENTE.RUBRO7_CLIENTE (no con E_MAIL); null si el cliente no tiene. docs/fr-cliente-correo.sql.
+//  - POTENCIAL 'S' = cliente potencial creado en la app (clientesPotenciales de /fr/sync/enviar), aun no
+//    existe en Softland: solo visitas y cotizaciones. null = cliente normal. docs/fr-cliente-potencial.sql.
 //  - tiposCliente, nivelesPrecio, subtiposDoc, paises, divisiones1/2/3, condicionesPago y
 //    actividadesComerciales son catálogos completos (no dependen de la ruta) y salen tal cual de
 //    sus tablas. Los usa la pantalla de pedido (país, región, condición de pago, actividad).
@@ -68,6 +72,7 @@
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const { rutaClienteModel, rutaRtModel, rutaConsecutRtModel } = require("../../models");
+const { tieneTablaPendiente, TABLA: TABLA_PENDIENTE } = require("../../utils/pedidoPendiente");
 const {
   COLUMNAS_ENC, COLUMNAS_DET, FECHAS_ENC, COLUMNAS_ENC_DEV, COLUMNAS_DET_DEV, FECHAS_ENC_DEV, FECHAS_ENC_INV,
 } = require("./syncEnviar");
@@ -81,7 +86,10 @@ const CAMPOS_CLIENTE_CIA = `COD_CLT, COD_CIA, LST_PRE, IND_MON, NOM_CTO, NUM_TEL
   RAZONSOCIAL, USA_MONTO_TOPE, MONTO_TOPE, CATEGORIA_TIPO_NIT,
   division_geografica3 AS DIVISION_GEOGRAFICA3, codActividad, desActividad,
   nomEncargadoCompras, telEncargadoCompras, nomEncargadoPagos, telEncargadoPagos,
-  TIPO_CLI`;
+  TIPO_CLI, CORREO, POTENCIAL`;
+// OJO: cada columna se separa por coma para ponerle "CC." (CAMPOS_CLIENTE_CIA_CC): aqui no van
+// expresiones con comas (NULLIF, ISNULL...), solo columnas o "columna AS ALIAS".
+// POTENCIAL es char(1): 'S' o NULL.
 
 // SQL Server limita los parametros por consulta (~2100): las listas largas se consultan por lotes.
 const porLotes = async (lista, consulta, tamano = 500) => {
@@ -1952,14 +1960,18 @@ const getSyncRecibosPendientes = async (req, res) => {
 //
 // result: {
 //   recibos:      [{ CONSEC_DEP, NUM_DEP }],
-//   notasCredito: [{ COD_CIA, COD_ZON, NUM_DEV }]
+//   notasCredito: [{ COD_CIA, COD_ZON, NUM_DEV }],
+//   descuentos:   [{ ID, COD_CIA, COD_ZON, NUM_PED, COD_CLT, TIP_DOC, ESTADO, FECHA_RECIBIDO, FECHA_RESUELTO }]
+//                 (Fase 1b: documentos con descuento sobre el tope de SUS rutas en TODOS los estados:
+//                 P pendiente, S aprobado, N rechazado; [] si aun no existe FR_PEDIDO_PENDIENTE)
 // }
 // Sale de la columna APROBADO = 'S' de alCXC_ENC_DEP (recibos) y alFAC_ENC_DEV (notas).
 const getSyncAprobaciones = async (req, res) => {
   try {
     const handheld = String((req.mobile.handheld && req.mobile.handheld.HANDHELD) || "").trim();
     const rutas = req.mobile.codigosRuta.length ? req.mobile.codigosRuta : ["--"];
-    const [recibos, notasCredito] = await Promise.all([
+    const conPendientes = await tieneTablaPendiente();
+    const [recibos, notasCredito, descuentos] = await Promise.all([
       sequelize.query(
         `SELECT E.CONSEC_DEP, LTRIM(RTRIM(E.NUM_DEP)) AS NUM_DEP
            FROM COAGRO2.erpadmin.alCXC_ENC_DEP E
@@ -1977,8 +1989,23 @@ const getSyncAprobaciones = async (req, res) => {
           ORDER BY E.FEC_DEV DESC`,
         { replacements: { rutas }, type: QueryTypes.SELECT }
       ),
+      // Fase 1b: pedidos/cotizaciones con descuento sobre el tope y su estado (P pendiente, S aprobado,
+      // N rechazado). Los aprobados ya estan en alFAC_ENC_PED; los rechazados nunca entran.
+      conPendientes
+        ? sequelize.query(
+            `SELECT P.ID, LTRIM(RTRIM(P.COD_CIA)) AS COD_CIA, LTRIM(RTRIM(P.COD_ZON)) AS COD_ZON,
+                    LTRIM(RTRIM(P.NUM_PED)) AS NUM_PED, LTRIM(RTRIM(P.COD_CLT)) AS COD_CLT, P.TIP_DOC, P.ESTADO,
+                    CONVERT(varchar(19), P.FECHA_RECIBIDO, 120) AS FECHA_RECIBIDO,
+                    CONVERT(varchar(19), P.FECHA_RESUELTO, 120) AS FECHA_RESUELTO
+               FROM ${TABLA_PENDIENTE} P
+              WHERE P.COD_ZON IN (:rutas)
+                AND P.FECHA_RECIBIDO >= DATEADD(day, -60, CAST(GETDATE() AS date))
+              ORDER BY P.FECHA_RECIBIDO DESC`,
+            { replacements: { rutas }, type: QueryTypes.SELECT }
+          )
+        : Promise.resolve([]),
     ]);
-    res.send({ result: { recibos, notasCredito }, success: true, errors: [] });
+    res.send({ result: { recibos, notasCredito, descuentos }, success: true, errors: [] });
   } catch (error) {
     console.log(error);
     res.send({ result: {}, success: false, errors: ["Error al preparar la sincronizacion de aprobaciones"] });

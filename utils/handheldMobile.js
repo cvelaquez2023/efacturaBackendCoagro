@@ -1,5 +1,6 @@
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../config/mssql");
+const { rutasReasignadas } = require("./reasignacionRuta");
 
 // Largo de HANDHELD_RT.FIRMA (varchar 2048).
 const FIRMA_MAX = 2048;
@@ -26,6 +27,10 @@ const normalizarFirma = (firma) => String(firma ?? "").trim();
  *  - FIRMA vacia sin vincular (sesion): error, el equipo debe volver a hacer login.
  *  - FIRMA distinta: error, la handheld es de otro equipo. Para cambiar de equipo
  *    el Admin la libera con PUT /fr/handheldRt/:handheld/liberar.
+ *
+ * Reasignaciones temporales (Fase 3, utils/reasignacionRuta.js): a las rutas propias se agregan las
+ * que un supervisor le reasigno y estan vigentes hoy (REASIGNADA 'S', REASIGNACION_ID,
+ * HANDHELD_ORIGEN, REASIGNADA_HASTA). Las propias no traen esas columnas.
  *
  * @param {string} codigo   codigo de la handheld (HANDHELD_RT.HANDHELD)
  * @param {{ firma: string, vincular?: boolean }} opciones
@@ -72,7 +77,7 @@ const resolverHandheld = async (codigo, { firma, vincular = false } = {}) => {
     };
   }
 
-  const rutas = await sequelize.query(
+  const propias = await sequelize.query(
     `SELECT a.RUTA, r.DESCRIPCION, a.AGENTE, a.BODEGA, ba.BODEGA AS BODEGA_ERP, a.GRUPO_ARTICULO
        FROM COAGRO2.erpadmin.RUTA_ASIGNADA_RT a
        LEFT JOIN COAGRO2.erpadmin.RUTA_RT r ON r.RUTA = a.RUTA
@@ -81,6 +86,9 @@ const resolverHandheld = async (codigo, { firma, vincular = false } = {}) => {
       ORDER BY a.RUTA`,
     { replacements: { handheld: hh.HANDHELD }, type: QueryTypes.SELECT }
   );
+  const reasignadas = await rutasReasignadas(String(hh.HANDHELD).trim());
+  const yaTiene = new Set(propias.map((r) => String(r.RUTA).trim().toUpperCase()));
+  const rutas = [...propias, ...reasignadas.filter((r) => !yaTiene.has(String(r.RUTA).trim().toUpperCase()))];
   if (!rutas.length) {
     return { error: `La handheld ${handheld} no tiene una ruta activa asignada` };
   }

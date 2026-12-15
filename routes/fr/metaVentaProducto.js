@@ -9,6 +9,7 @@ const {
   deletePeriodoMetas,
   actualizarVentasMetas,
   ventasDiarias,
+  revisarEquiposMetas,
 } = require("../../controllers/fr/metaVentaProducto");
 const { importarMetasVenta, consultaMetasVenta } = require("../../controllers/fr/metaVentaImportar");
 
@@ -30,6 +31,8 @@ router.delete("/periodo", authMiddleware, roles, deletePeriodoMetas);
 router.post("/actualizarVentas", authMiddleware, roles, actualizarVentasMetas);
 // Solo lectura: ventas del ERP por vendedor/articulo/dia. ?anio&mes obligatorios, &vendedor &articulo opcionales.
 router.get("/ventasDiarias", authMiddleware, roles, ventasDiarias);
+// Opcion C: metas cargadas cuyo lider no es el del equipo del vendedor. ?anio&mes&vendedor opcionales.
+router.get("/revisarEquipos", authMiddleware, roles, revisarEquiposMetas);
 
 router.get("/", authMiddleware, roles, getMetasVentaProducto);
 router.get("/:id", authMiddleware, roles, getMetaVentaProducto);

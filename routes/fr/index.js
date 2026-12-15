@@ -7,6 +7,8 @@ const router = express.Router();
 // App movil: registro/login sin sesion; la sync exige el token movil (rol RUTA).
 router.use("/mobile", require("./mobile"));
 router.use("/sync", require("./sync"));
+// App del Supervisor (token movil, rol Supervisor, filtrado por su equipo).
+router.use("/supervisor", require("./supervisor"));
 // Todos los endpoints de facturacion de rutas (rutas, metas, promociones, etc.):
 // Admin y Supervisor tienen el mismo acceso. RUTA solo entra por /mobile y /sync.
 router.use(authMiddleware, checkRol(["Admin", "Supervisor"]));
@@ -17,6 +19,7 @@ router.use("/efectividadVisita", require("./efectividadVisita"));
 router.use("/reporteVisita", require("./reporteVisita"));
 router.use("/reporte", require("./reporte"));
 router.use("/pedido", require("./pedido"));
+router.use("/pedidoPendiente", require("./pedidoPendiente"));
 router.use("/notaCredito", require("./notaCredito"));
 router.use("/inventarioCliente", require("./inventarioCliente"));
 router.use("/globalesRuteo", require("./globalesRuteo"));
@@ -24,6 +27,7 @@ router.use("/grupoArticuloRt", require("./grupoArticuloRt"));
 router.use("/handheldRt", require("./handheldRt"));
 router.use("/rutaRt", require("./rutaRt"));
 router.use("/clienteRt", require("./clienteRt"));
+router.use("/clientePotencial", require("./clientePotencial"));
 router.use("/articuloRt", require("./articuloRt"));
 router.use("/clienteErp", require("./clienteErp"));
 router.use("/facturaErp", require("./facturaErp"));
@@ -61,6 +65,8 @@ router.use("/descuentoNivel", require("./descuentoNivel"));
 router.use("/bonificacionCliart", require("./bonificacionCliart"));
 router.use("/bonificacionNivel", require("./bonificacionNivel"));
 router.use("/promocional", require("./promocional"));
+router.use("/equipo", require("./equipo"));
+router.use("/handheldEstado", require("./handheldEstado"));
 
 
 module.exports = router;
