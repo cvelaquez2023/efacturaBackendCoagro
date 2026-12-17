@@ -105,6 +105,9 @@ const notaCreditoV2 = (d) => {
  * - Resumen: "descuento" (descuento global en v1) pasa a descuGravada; nuevos
  *   tributos, totalNoOnerosas y saldoFavor.
  */
+// CAT-015: IVA exportaciones 0%
+const TRIBUTO_EXPORTACION = "C3";
+
 const exportacionV2 = (d) => {
   const raiz = {
     identificacion: d.identificacion,
@@ -126,7 +129,9 @@ const exportacionV2 = (d) => {
       precioUni: item.precioUni,
       montoDescu: item.montoDescu,
       ventaGravada: item.ventaGravada,
-      tributos: item.tributos ?? null,
+      // Ítem gravado: Hacienda exige el tributo (rechazo real 2026-12-16:
+      // "[cuerpoDocumento.1.tributos] DEBE PROPORCIONAR UN VALOR")
+      tributos: item.tributos ?? (item.ventaGravada > 0 ? [TRIBUTO_EXPORTACION] : null),
       noGravado: item.noGravado ?? 0,
     })),
     resumen: d.resumen,
@@ -135,7 +140,12 @@ const exportacionV2 = (d) => {
   const r = { ...raiz.resumen };
   renombrar(r, "descuento", "descuGravada");
   r.descuGravada = r.descuGravada ?? 0;
-  r.tributos = r.tributos ?? null;
+  const conC3 = raiz.cuerpoDocumento.some((i) => (i.tributos || []).includes(TRIBUTO_EXPORTACION));
+  r.tributos =
+    r.tributos ??
+    (conC3
+      ? [{ codigo: TRIBUTO_EXPORTACION, descripcion: "Impuesto al Valor Agregado (exportaciones) 0%", valor: 0 }]
+      : null);
   r.totalNoOnerosas = r.totalNoOnerosas ?? 0;
   r.saldoFavor = r.saldoFavor ?? 0;
   raiz.resumen = r;
