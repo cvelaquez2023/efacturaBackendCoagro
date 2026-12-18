@@ -27,7 +27,10 @@ const guardarDte = async (datos,empresa) => {
       //borramos el detalle de todo menos las observaciones
       await SqlDeleteDts(dte_id[0].Dte_id);
       await sequelize.query(
-        `update dte.dbo.dtes set codigoGeneracion='${datos.codigoGeneracion}' where Dte_Id=${dte_id[0].Dte_id}`,
+        // En el reenvío la firma también cambia (antes quedaba la del primer intento)
+        `update dte.dbo.dtes set codigoGeneracion='${datos.codigoGeneracion}'${
+          typeof datos.firma === "string" ? `,firma='${datos.firma}'` : ""
+        } where Dte_Id=${dte_id[0].Dte_id}`,
         { type: QueryTypes.SELECT }
       );
     }

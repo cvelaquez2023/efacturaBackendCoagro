@@ -14,6 +14,7 @@ const { sequelize } = require("./mssql");
 const { QueryTypes } = require("sequelize");
 const { watch } = require("fs");
 const { validaDte } = require("../utils/validaDte");
+const logger = require("../utils/logger");
 
 // ---------------------------------------------------------------------
 // Normativa DTE v2.0 (MH 2026). Cada empresa pasa a v2 cuando su columna
@@ -65,6 +66,20 @@ const duiMH = (contribuyente, v2) => {
   return v2 ? digitos.substring(0, 9) : digitos.substring(0, 8) + "-" + digitos.substring(8, 9);
 };
 
+// País del receptor FEX (CAT-020). v1: código numérico (9483). v2: ISO de 2 letras;
+// Hacienda rechazó "9483" en FEX v3 con "#/receptor/codPais excede el tamaño
+// permitido" (2026-12-16). El ERP lo trae de CLIENTE.ZONA con ambos formatos.
+const PAIS_V1_A_ISO = {
+  9483: "GT", // Guatemala
+  9501: "HN", // Honduras
+  HOND: "HN",
+};
+const paisMH = (zona, v2) => {
+  const cod = String(zona ?? "").trim().toUpperCase();
+  if (!v2) return cod;
+  return PAIS_V1_A_ISO[cod] || cod;
+};
+
 const direccionEmpresa = (emp, v2) => {
   const dir = {
     departamento: emp.departamento,
@@ -84,6 +99,18 @@ const quitarCamposEmisorV1 = (e) => {
 };
 const _ambiente = process.env.DTE_AMBIENTE;
 const _moneda = process.env.MONEDA;
+
+// El firmador responde 200 también cuando falla: {status:"ERROR", body:{codigo,mensaje}}.
+// Antes se devolvía ese body y se guardaba/enviaba "[object Object]" como firma.
+// 803 = clave privada incorrecta; 812 = no existe el .crt del NIT.
+const firmaDeRespuesta = (data, nit) => {
+  if (data?.status === "OK" && typeof data.body === "string") return data.body;
+  logger.error(
+    `Firmador rechazó NIT ${nit}: ${data?.body?.codigo} ${data?.body?.mensaje}`,
+    { controller: "MH", action: "firmaMH" }
+  );
+  return "ERROR";
+};
 
 const firmaMH = async (datos, empresa) => {
   try {
@@ -117,8 +144,7 @@ const firmaMH = async (datos, empresa) => {
         );
       }
 
-      const data = await response.json();
-      return data.body;
+      return firmaDeRespuesta(await response.json(), datos.nit);
     }
     if (empresa[0].ambiente === "00") {
       const response = await fetch(
@@ -139,8 +165,7 @@ const firmaMH = async (datos, empresa) => {
         );
       }
 
-      const data = await response.json();
-      return data.body;
+      return firmaDeRespuesta(await response.json(), datos.nit);
     }
   } catch (error) {
     console.log("firanaerrore", error);
@@ -600,7 +625,7 @@ const receptor = async (_factura, tipoDte, esquema, empresa) => {
     const clienteExp = await SqlClienteExp(_factura, esquema);
     const receptor = {
       nombre: clienteExp[0].NOMBRE.replace("'", ""),
-      codPais: clienteExp[0].PAIS,
+      codPais: paisMH(clienteExp[0].PAIS, v2),
       nombrePais: clienteExp[0].NOMBREPAIS,
       complemento: clienteExp[0].DIRECCION_FACTURA,
       tipoDocumento: "37",

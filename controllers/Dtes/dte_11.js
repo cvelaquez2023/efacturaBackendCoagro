@@ -227,6 +227,7 @@ const _fechaFac = await SqlFactura(_factura, empresa[0].esquemaBD);
   const JsonCliente = {
     ...dte,
     respuestaMh: _respuestaMH,
+    firma: _firma,
   };
 
   if (_respuestaMH.estado === "RECHAZADO" && _respuestaMH.codigoMsg == "004") {

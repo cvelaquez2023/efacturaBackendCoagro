@@ -104,6 +104,20 @@ const reglasExtraMH = (json, tipo) => {
     errores.push(`/receptor/numDocumento: DUI "${rec.numDocumento}" debe ir con 9 dígitos sin guion`);
   }
 
+  // FEX v3: país del receptor (CAT-020) = ISO de 2 letras. Rechazo real
+  // (2026-12-16): "9483" -> "#/receptor/codPais excede el tamaño permitido".
+  if (tipo === "11" && rec && !/^[A-Z]{2}$/.test(String(rec.codPais ?? ""))) {
+    errores.push(`/receptor/codPais: "${rec.codPais}" debe ser el código ISO de 2 letras (CAT-020, ej. GT)`);
+  }
+  // FEX v3: ítem gravado sin tributos -> "[cuerpoDocumento.N.tributos] DEBE PROPORCIONAR UN VALOR"
+  if (tipo === "11") {
+    (json?.cuerpoDocumento || []).forEach((item, i) => {
+      if (item.ventaGravada > 0 && !(item.tributos || []).length) {
+        errores.push(`/cuerpoDocumento/${i}/tributos: ítem gravado sin tributo (C3)`);
+      }
+    });
+  }
+
   if (tipo !== "invalidacion" && tipo !== "contingencia") return errores;
   const e = json?.emisor || {};
   const revisar = (campo, formato, ejemplo) => {
