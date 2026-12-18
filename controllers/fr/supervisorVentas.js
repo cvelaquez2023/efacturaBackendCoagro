@@ -1,9 +1,10 @@
 //
 // Ruteo Supervisor - ventas por vendedor (Fase 2, solo consulta).
-// El supervisor NO ve montos en dinero (venta, descuentos, devoluciones, costo, ganancia, margen; decision
-// del 2026-12-16): las ventas se le muestran en UNIDADES. metricas() sigue calculando los montos para uso
-// interno (alertas), pero getVentas/getVentasVendedor responden solo con volumen() (unidades, facturas
-// y clientes). Tampoco el % de descuento: el descuento de cada pedido ya lo ve en Pedidos del dia.
+// El supervisor NO ve los montos facturados reales ni utilidades (costo, ganancia, margen; decision del
+// 2026-12-16): las ventas se le muestran en UNIDADES y, desde el 2026-12-18, tambien su monto a PRECIO DE
+// LISTA (unidades x lista, ver "MONTOS A PRECIO DE LISTA" abajo). metricas() sigue calculando los montos
+// reales para uso interno (alertas), pero getVentas/getVentasVendedor responden solo con volumen() y
+// montos(). Tampoco el % de descuento: el descuento de cada pedido ya lo ve en Pedidos del dia.
 //
 // Fuente: lo FACTURADO en el ERP (CINCOH.FACTURA + FACTURA_LINEA, ANULADA = 'N'), por FACTURA.VENDEDOR:
 // todas las ventas del vendedor (ruteo y oficina), igual que las metas. F suma, D (devolucion) resta.
@@ -28,17 +29,27 @@
 //   cascada en unidades (facturadas -> devueltas -> netas), porArticulo, porCliente, bonificados y
 //   comparacion contra su equipo.
 // orden=venta se acepta como sinonimo de unidades (versiones anteriores de la app).
+//
+// MONTOS A PRECIO DE LISTA (decision del 2026-12-18): junto a las unidades se muestra su valor en dinero
+// = unidades x precio de LISTA vigente hoy (erpadmin.ARTICULO_PRECIO, nivel de precio de cada factura,
+// FACTURA.NIVEL_PRECIO; seleccion de utils/precioListaFr.js, la misma de la app). No es lo facturado
+// (no descuenta descuentos ni usa el precio historico) ni revela costo, ganancia o margen. Campos:
+//   montoFacturado, montoDevuelto, monto (= facturado - devuelto); sinPrecio = articulos sin precio de
+//   lista (cuentan 0).
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
 const { alcanceSupervisor } = require("../../utils/equipoSupervisor");
+const { cargarPreciosLista, precioListaDe } = require("../../utils/precioListaFr");
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const FECHA = /^\d{4}-\d{2}-\d{2}$/;
 const PERIODOS = ["hoy", "semana", "mes", "anio", "rango"];
-const ORDEN_LISTA = { unidades: "unidades", venta: "unidades", facturas: "facturas" };
-const ORDEN_DETALLE = { unidades: "unidades", venta: "unidades" };
+const ORDEN_LISTA = { unidades: "unidades", venta: "unidades", monto: "monto", facturas: "facturas" };
+const ORDEN_DETALLE = { unidades: "unidades", venta: "unidades", monto: "monto" };
 const MAX_DIAS_RANGO = 366;
+const FUENTE =
+  "Unidades facturadas en el ERP, menos devoluciones; montos a precio de lista vigente. No incluye pedidos aun no facturados.";
 const BONIFICADA = "('B', '1', 'S')";
 
 const fallo = (res, mensaje) => res.send({ result: {}, success: false, errors: [mensaje] });
@@ -67,7 +78,7 @@ const resolverPeriodo = async (query) => {
   );
   if (periodo !== "rango") {
     const desde = { hoy: f.HOY, semana: f.LUNES, mes: f.MES, anio: f.ANIO }[periodo];
-    return { periodo, desde, hasta: f.HOY };
+    return { periodo, desde, hasta: f.HOY, hoy: f.HOY };
   }
   const desde = txt(query.desde);
   const hasta = txt(query.hasta);
@@ -77,7 +88,7 @@ const resolverPeriodo = async (query) => {
   if (hasta < desde) return { error: "La fecha hasta no puede ser menor que la fecha desde" };
   const dias = (Date.parse(`${hasta}T00:00:00Z`) - Date.parse(`${desde}T00:00:00Z`)) / 86400000 + 1;
   if (dias > MAX_DIAS_RANGO) return { error: `El rango no puede pasar de ${MAX_DIAS_RANGO} dias` };
-  return { periodo, desde, hasta };
+  return { periodo, desde, hasta, hoy: f.HOY };
 };
 
 // Intervalos [desde, hasta] de cada vendedor dentro del periodo (vigencia en el equipo).
@@ -151,6 +162,62 @@ const volumen = (r = {}) => {
   };
 };
 
+// Unidades por vendedor, cliente, articulo y nivel de precio de la factura, valorizadas a precio de
+// lista vigente en `fecha`: [{ VENDEDOR, CLIENTE, ARTICULO, montoFacturado, montoDevuelto, sinPrecio }].
+const lineasValorizadas = async (intervalos, fecha) => {
+  if (!intervalos.length) return [];
+  const { cte, replacements } = sqlIntervalos(intervalos);
+  const filas = await sequelize.query(
+    `WITH ${cte}
+     SELECT UPPER(LTRIM(RTRIM(FV.VENDEDOR))) AS VENDEDOR, LTRIM(RTRIM(FV.CLIENTE)) AS CLIENTE,
+            LTRIM(RTRIM(L.ARTICULO)) AS ARTICULO, LTRIM(RTRIM(F.NIVEL_PRECIO)) AS NIVEL_PRECIO,
+            SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'F' THEN L.CANTIDAD ELSE 0 END) AS FACTURADAS,
+            SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN L.CANTIDAD ELSE 0 END) AS DEVUELTAS
+       FROM FV
+       JOIN COAGRO2.CINCOH.FACTURA F ON F.FACTURA = FV.FACTURA AND F.TIPO_DOCUMENTO = FV.TIPO_DOCUMENTO
+       JOIN COAGRO2.CINCOH.FACTURA_LINEA L ON L.FACTURA = FV.FACTURA AND L.TIPO_DOCUMENTO = FV.TIPO_DOCUMENTO
+      GROUP BY UPPER(LTRIM(RTRIM(FV.VENDEDOR))), LTRIM(RTRIM(FV.CLIENTE)), LTRIM(RTRIM(L.ARTICULO)),
+               LTRIM(RTRIM(F.NIVEL_PRECIO))`,
+    { replacements, type: QueryTypes.SELECT }
+  );
+  const precios = await cargarPreciosLista(
+    filas.map((f) => f.ARTICULO),
+    filas.map((f) => f.NIVEL_PRECIO)
+  );
+  return filas.map((f) => {
+    const precio = precioListaDe(precios, { articulo: f.ARTICULO, nivel: f.NIVEL_PRECIO, fecha });
+    return {
+      VENDEDOR: f.VENDEDOR,
+      CLIENTE: f.CLIENTE,
+      ARTICULO: f.ARTICULO,
+      montoFacturado: (Number(f.FACTURADAS) || 0) * (precio || 0),
+      montoDevuelto: (Number(f.DEVUELTAS) || 0) * (precio || 0),
+      sinPrecio: precio == null ? f.ARTICULO : null,
+    };
+  });
+};
+
+// Suma las lineas valorizadas por clave: Map clave -> { montoFacturado, montoDevuelto, sinPrecio:Set }.
+const montosPor = (lineas, clave) => {
+  const mapa = new Map();
+  for (const l of lineas) {
+    const k = clave(l);
+    if (!mapa.has(k)) mapa.set(k, { montoFacturado: 0, montoDevuelto: 0, sinPrecio: new Set() });
+    const a = mapa.get(k);
+    a.montoFacturado += l.montoFacturado;
+    a.montoDevuelto += l.montoDevuelto;
+    if (l.sinPrecio) a.sinPrecio.add(l.sinPrecio);
+  }
+  return mapa;
+};
+
+// Lo que viaja a la app: montos a precio de lista (sin acumulado: ceros).
+const montos = (a) => {
+  const montoFacturado = dinero(a?.montoFacturado);
+  const montoDevuelto = dinero(a?.montoDevuelto);
+  return { montoFacturado, montoDevuelto, monto: dinero(montoFacturado - montoDevuelto) };
+};
+
 // Totales por vendedor: { VENDEDOR -> fila SQL } (+ costo de bonificados por vendedor).
 const agregadosPorVendedor = async (intervalos) => {
   if (!intervalos.length) return { filas: new Map(), bonif: new Map() };
@@ -210,7 +277,11 @@ const getVentas = async (req, res) => {
     if (equipoId) vendedores = vendedores.filter((v) => String(v.EQUIPO_ID) === equipoId);
 
     const intervalos = intervalosDe(vendedores, p.desde, p.hasta);
-    const { filas } = await agregadosPorVendedor(intervalos);
+    const [{ filas }, lineas] = await Promise.all([
+      agregadosPorVendedor(intervalos),
+      lineasValorizadas(intervalos, p.hoy),
+    ]);
+    const montoVendedor = montosPor(lineas, (l) => l.VENDEDOR);
     const equipoNombre = new Map(alcance.equipos.map((e) => [e.ID, e.NOMBRE]));
 
     // Una fila por vendedor (si estuvo en dos equipos del mismo supervisor, se queda el ultimo).
@@ -227,6 +298,7 @@ const getVentas = async (req, res) => {
           .filter((i) => i.VENDEDOR === v.VENDEDOR)
           .map(({ DESDE, HASTA }) => ({ desde: DESDE, hasta: HASTA })),
         ...volumen(f),
+        ...montos(montoVendedor.get(v.VENDEDOR.toUpperCase())),
         facturas: f.FACTURAS || 0,
         devolucionesDocs: f.DOCS_DEVOLUCION || 0,
         clientes: f.CLIENTES || 0,
@@ -235,11 +307,14 @@ const getVentas = async (req, res) => {
 
     const totales = {
       ...volumen(sumar([...filas.values()])),
+      ...montos(montosPor(lineas, () => "T").get("T")),
       facturas: lista.reduce((s, v) => s + v.facturas, 0),
       vendedores: lista.length,
+      sinPrecio: new Set(lineas.filter((l) => l.sinPrecio).map((l) => l.sinPrecio)).size,
     };
     const promedioEquipo = {
       unidadesPorVendedor: lista.length ? cantidad(totales.unidades / lista.length) : 0,
+      montoPorVendedor: lista.length ? dinero(totales.monto / lista.length) : 0,
     };
     const campo = ORDEN_LISTA[orden];
     lista.sort((a, b) => (b[campo] ?? -Infinity) - (a[campo] ?? -Infinity));
@@ -249,7 +324,7 @@ const getVentas = async (req, res) => {
         periodo: p.periodo,
         desde: p.desde,
         hasta: p.hasta,
-        fuente: "Unidades facturadas en el ERP, menos devoluciones. No incluye pedidos aun no facturados.",
+        fuente: FUENTE,
         equipos: equipoId ? alcance.equipos.filter((e) => String(e.ID) === equipoId) : alcance.equipos,
         totales,
         promedioEquipo,
@@ -287,9 +362,11 @@ const getVentasVendedor = async (req, res) => {
     const intervalosEquipo = intervalosDe(companeros, p.desde, p.hasta);
 
     const { cte, replacements } = sqlIntervalos(intervalos);
-    const [propio, equipo, porArticulo, porCliente, bonificados] = await Promise.all([
+    const [propio, equipo, lineas, lineasEquipo, porArticulo, porCliente, bonificados] = await Promise.all([
       agregadosPorVendedor(intervalos),
       agregadosPorVendedor(intervalosEquipo),
+      lineasValorizadas(intervalos, p.hoy),
+      lineasValorizadas(intervalosEquipo, p.hoy),
       sequelize.query(
         `WITH ${cte}
          SELECT LTRIM(RTRIM(L.ARTICULO)) AS ARTICULO, MAX(A.DESCRIPCION) AS DESCRIPCION, ${SUMAS}
@@ -324,28 +401,31 @@ const getVentasVendedor = async (req, res) => {
     ]);
 
     const fila = propio.filas.get(codigo) || {};
-    const m = volumen(fila);
-    const mEquipo = volumen(sumar([...equipo.filas.values()]));
+    const m = { ...volumen(fila), ...montos(montosPor(lineas, () => "T").get("T")) };
+    const mEquipo = { ...volumen(sumar([...equipo.filas.values()])), ...montos(montosPor(lineasEquipo, () => "T").get("T")) };
+    const montoArticulo = montosPor(lineas, (l) => l.ARTICULO.toUpperCase());
+    const montoCliente = montosPor(lineas, (l) => l.CLIENTE.toUpperCase());
     const vendedoresEquipo = new Set(companeros.map((v) => v.VENDEDOR.toUpperCase())).size;
 
     const campo = ORDEN_DETALLE[orden];
-    const ordenar = (lista) =>
+    const ordenar = (lista, montoDe) =>
       lista
         // eslint-disable-next-line no-unused-vars
         .map(({ VENTA_BRUTA, DESCUENTOS, DEVOLUCIONES, COSTO, UNIDADES, UNIDADES_FACTURADAS, UNIDADES_DEVUELTAS, ...resto }) => ({
           ...resto,
           ...volumen({ UNIDADES_FACTURADAS, UNIDADES_DEVUELTAS }),
+          ...montos(montoDe(resto)),
         }))
         .sort((a, b) => (b[campo] ?? -Infinity) - (a[campo] ?? -Infinity));
-    const articulos = ordenar(porArticulo);
-    const clientes = ordenar(porCliente);
+    const articulos = ordenar(porArticulo, (r) => montoArticulo.get(txt(r.ARTICULO).toUpperCase()));
+    const clientes = ordenar(porCliente, (r) => montoCliente.get(txt(r.CLIENTE).toUpperCase()));
 
     res.send({
       result: {
         periodo: p.periodo,
         desde: p.desde,
         hasta: p.hasta,
-        fuente: "Unidades facturadas en el ERP, menos devoluciones. No incluye pedidos aun no facturados.",
+        fuente: FUENTE,
         vendedor: {
           VENDEDOR: suyos[0].VENDEDOR,
           NOMBRE: suyos[0].NOMBRE,
@@ -355,17 +435,19 @@ const getVentasVendedor = async (req, res) => {
           devolucionesDocs: fila.DOCS_DEVOLUCION || 0,
           clientes: fila.CLIENTES || 0,
         },
-        totales: m,
-        // En unidades: facturadas -> devueltas -> netas (el supervisor no ve montos).
+        totales: { ...m, sinPrecio: new Set(lineas.filter((l) => l.sinPrecio).map((l) => l.sinPrecio)).size },
+        // Facturadas -> devueltas -> netas, en unidades y su monto a precio de lista.
         cascada: [
-          { concepto: "UNIDADES_FACTURADAS", unidades: m.unidadesFacturadas },
-          { concepto: "UNIDADES_DEVUELTAS", unidades: -m.unidadesDevueltas },
-          { concepto: "UNIDADES_NETAS", unidades: m.unidades, subtotal: true },
+          { concepto: "UNIDADES_FACTURADAS", unidades: m.unidadesFacturadas, monto: m.montoFacturado },
+          { concepto: "UNIDADES_DEVUELTAS", unidades: -m.unidadesDevueltas, monto: -m.montoDevuelto },
+          { concepto: "UNIDADES_NETAS", unidades: m.unidades, monto: m.monto, subtotal: true },
         ],
         vsEquipo: {
           vendedores: vendedoresEquipo,
           unidadesVendedor: m.unidades,
           unidadesPromedioEquipo: vendedoresEquipo ? cantidad(mEquipo.unidades / vendedoresEquipo) : 0,
+          montoVendedor: m.monto,
+          montoPromedioEquipo: vendedoresEquipo ? dinero(mEquipo.monto / vendedoresEquipo) : 0,
         },
         porArticulo: { total: articulos.length, filas: articulos.slice(0, limit) },
         porCliente: { total: clientes.length, filas: clientes.slice(0, limit) },
