@@ -7,9 +7,10 @@
 // actualiza con el SP). Cuenta TODO el mes del vendedor: la meta es suya, no del equipo; la vigencia
 // (FR_EQUIPO_VENDEDOR) solo decide si aparece (estuvo en el equipo algun dia del mes).
 //
-// Cumplimiento (decision 2026-12-08): por articulo = vendido / meta * 100; del vendedor = PROMEDIO de los
-// articulos con meta > 0, cada uno topado en 100 (vender de mas en uno no tapa otro). Tambien cuantos
-// llegan al minimo y cuantos a la meta.
+// Cumplimiento (decision 2026-12-17, igual que el Dashboard de Metas de la web): por articulo = vendido /
+// meta * 100; del vendedor y del equipo = SUMA de unidades vendidas / SUMA de unidades meta * 100 (de los
+// articulos con meta > 0, sin topar). Antes era el promedio de % topados en 100 y no cuadraba con la web.
+// Tambien cuantos llegan al minimo y cuantos a la meta.
 // Proyeccion al cierre: lineal por dias habiles lunes a sabado (sin feriados):
 //   proyectado = vendido / habilesTranscurridos * habilesDelMes   (mes pasado = lo vendido).
 // Estado por cumplimiento PROYECTADO: VERDE >= 100, NARANJA >= PORC_META_RIESGO (FR_PARAMETRO_SUPERVISOR,
@@ -17,10 +18,13 @@
 //
 // GET /fr/supervisor/metas?anio=&mes=&equipoId=&limitArticulos=10
 //   Mes por defecto = el actual (servidor SQL). result: periodo (dias habiles), equipo (cumplimiento
-//   promedio de los vendedores con metas + serieDiaria para la grafica), ranking de vendedores y los
-//   articulos con mas brecha (en dinero: unidades faltantes x precio promedio de venta de 90 dias).
+//   = unidades vendidas / unidades meta de los vendedores con metas + serieDiaria para la grafica), ranking de vendedores y los
+//   articulos con mas brecha (unidades faltantes).
 // GET /fr/supervisor/metas/:vendedor?anio=&mes=
-//   Todos sus articulos (orden por brecha), su serieDiaria y la comparacion con el promedio del equipo.
+//   Todos sus articulos (orden por brecha en unidades), su serieDiaria y la comparacion con el promedio
+//   del equipo.
+// El supervisor NO ve montos en dinero (decision 2026-12-16): calcular() aun valoriza la brecha y trae el
+// incentivo para uso interno, pero sinMontos() los quita de las respuestas.
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
@@ -34,6 +38,16 @@ const r1 = (n) => (n === null || n === undefined ? null : Math.round(n * 10) / 1
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const pad = (n) => String(n).padStart(2, "0");
 const mismo = (a, b) => txt(a).toUpperCase() === txt(b).toUpperCase();
+
+// Quita los montos en dinero (a cualquier profundidad) de lo que se responde al supervisor.
+const MONTOS = new Set(["valorVendido", "brechaValor", "incentivo", "incentivoEnJuego", "incentivoEstimado"]);
+const sinMontos = (v) => {
+  if (Array.isArray(v)) return v.map(sinMontos);
+  if (!v || typeof v !== "object") return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (!MONTOS.has(k)) out[k] = sinMontos(x);
+  return out;
+};
 
 // ---------- Periodo y dias habiles ----------
 
@@ -184,21 +198,26 @@ const lineaArticulo = (m, ventas, per, precio, riesgo) => {
   };
 };
 
-// Promedio de % topados en 100 (solo articulos con meta > 0); null si no hay.
-const promedioTopado = (valores) => {
-  const v = valores.filter((x) => x !== null && x !== undefined);
-  return v.length ? v.reduce((s, x) => s + Math.min(x, 100), 0) / v.length : null;
-};
+// % = unidades / unidades meta * 100; null sin meta o sin unidades (proyeccion aun no disponible).
+const pctUnidades = (unidades, meta) => (meta > 0 && unidades !== null ? (unidades / meta) * 100 : null);
 
 const resumenVendedor = (v, lineas, per, riesgo) => {
   const conMeta = lineas.filter((l) => l.meta > 0);
-  const cumplimiento = promedioTopado(conMeta.map((l) => (l.vendido / l.meta) * 100));
-  const proyectado = per.cerrado
-    ? cumplimiento
-    : promedioTopado(conMeta.map((l) => (l.proyectado === null ? null : (l.proyectado / l.meta) * 100)));
+  const metaUnidades = conMeta.reduce((s, l) => s + l.meta, 0);
+  const vendidoUnidades = conMeta.reduce((s, l) => s + l.vendido, 0);
+  const proyectadoUnidades = per.cerrado
+    ? vendidoUnidades
+    : conMeta.length && conMeta.every((l) => l.proyectado !== null)
+      ? conMeta.reduce((s, l) => s + l.proyectado, 0)
+      : null;
+  const cumplimiento = pctUnidades(vendidoUnidades, metaUnidades);
+  const proyectado = pctUnidades(proyectadoUnidades, metaUnidades);
   return {
     ...v,
     articulos: lineas.length,
+    metaUnidades: r2(metaUnidades),
+    vendidoUnidades: r2(vendidoUnidades),
+    proyectadoUnidades: proyectadoUnidades === null ? null : r2(proyectadoUnidades),
     articulosConMinimo: lineas.filter((l) => l.alcanzaMinimo).length,
     articulosCumplidos: lineas.filter((l) => l.alcanzaMeta).length,
     cumplimiento: r1(cumplimiento),
@@ -209,7 +228,7 @@ const resumenVendedor = (v, lineas, per, riesgo) => {
   };
 };
 
-// Serie diaria del cumplimiento acumulado (promedio topado) de un conjunto de vendedores.
+// Serie diaria del cumplimiento acumulado (unidades vendidas / unidades meta) de un conjunto de vendedores.
 // metasPor: Map VENDEDOR -> [meta], ventasDia: Map `${VENDEDOR}|${ARTICULO}` -> Map(dia -> unidades).
 const serieDiaria = (metasPor, ventasDia, per) => {
   const acumulado = new Map(); // `${V}|${A}` -> unidades acumuladas
@@ -217,24 +236,19 @@ const serieDiaria = (metasPor, ventasDia, per) => {
   for (const [i, d] of per.dias.entries()) {
     if (!per.corte || d.fecha > per.corte) break;
     const dia = i + 1;
-    const porVendedor = [];
+    let meta = 0;
+    let vendido = 0;
     for (const [ven, metas] of metasPor) {
-      const pcts = metas
-        .filter((m) => m.META > 0)
-        .map((m) => {
-          const k = `${ven}|${m.ARTICULO}`;
-          const total = (acumulado.get(k) || 0) + ((ventasDia.get(k) && ventasDia.get(k).get(dia)) || 0);
-          acumulado.set(k, total);
-          return (total / m.META) * 100;
-        });
-      const p = promedioTopado(pcts);
-      if (p !== null) porVendedor.push(p);
+      for (const m of metas) {
+        if (!(m.META > 0)) continue;
+        const k = `${ven}|${m.ARTICULO}`;
+        const total = (acumulado.get(k) || 0) + ((ventasDia.get(k) && ventasDia.get(k).get(dia)) || 0);
+        acumulado.set(k, total);
+        meta += m.META;
+        vendido += total;
+      }
     }
-    serie.push({
-      fecha: d.fecha,
-      habil: d.habil,
-      cumplimiento: porVendedor.length ? r1(porVendedor.reduce((s, x) => s + x, 0) / porVendedor.length) : null,
-    });
+    serie.push({ fecha: d.fecha, habil: d.habil, cumplimiento: r1(pctUnidades(vendido, meta)) });
   }
   return serie;
 };
@@ -287,9 +301,12 @@ const periodoSalida = (per) => ({
   habilesRestantes: per.habilesMes - per.habilesTranscurridos,
 });
 
-const promedio = (xs) => {
-  const v = xs.filter((x) => x !== null && x !== undefined);
-  return v.length ? r1(v.reduce((s, x) => s + x, 0) / v.length) : null;
+// Cumplimiento de un grupo de vendedores (resumenes): suma de unidades / suma de metas, como la web.
+// campo: "vendidoUnidades" (cumplimiento) o "proyectadoUnidades" (proyectado; null si alguno no tiene).
+const cumplimientoGrupo = (resumenes, campo) => {
+  const v = resumenes.filter((x) => x.metaUnidades > 0);
+  if (!v.length || v.some((x) => x[campo] === null)) return null;
+  return r1(pctUnidades(v.reduce((s, x) => s + x[campo], 0), v.reduce((s, x) => s + x.metaUnidades, 0)));
 };
 
 // ---------- Handlers ----------
@@ -346,13 +363,13 @@ const getMetas = async (req, res) => {
         brechaValor: r2(a.brechaValor),
         cumplimiento: a.meta > 0 ? r1((a.vendido / a.meta) * 100) : null,
       }))
-      .sort((a, b) => b.brechaValor - a.brechaValor || b.brechaUnidades - a.brechaUnidades)
+      .sort((a, b) => b.brechaUnidades - a.brechaUnidades || b.vendedoresSinMinimo - a.vendedoresSinMinimo)
       .slice(0, limitArticulos);
 
-    const cumplimiento = promedio(conMetas.map((v) => v.cumplimiento));
-    const cumplimientoProyectado = promedio(conMetas.map((v) => v.cumplimientoProyectado));
+    const cumplimiento = cumplimientoGrupo(conMetas, "vendidoUnidades");
+    const cumplimientoProyectado = cumplimientoGrupo(conMetas, "proyectadoUnidades");
     res.send({
-      result: {
+      result: sinMontos({
         periodo: periodoSalida(per),
         umbrales: { PORC_META_RIESGO: riesgo },
         equipo: {
@@ -372,7 +389,7 @@ const getMetas = async (req, res) => {
         },
         ranking,
         articulosBrecha,
-      },
+      }),
       success: true,
       errors: [],
     });
@@ -400,13 +417,13 @@ const getMetasVendedor = async (req, res) => {
     const otros = [...porVendedor.values()].map((x) => x.resumen).filter((v) => v.articulos > 0);
 
     res.send({
-      result: {
+      result: sinMontos({
         periodo: periodoSalida(per),
         umbrales: { PORC_META_RIESGO: riesgo },
         vendedor: propio.resumen,
         vsEquipo: {
-          cumplimientoEquipo: promedio(otros.map((v) => v.cumplimiento)),
-          cumplimientoProyectadoEquipo: promedio(otros.map((v) => v.cumplimientoProyectado)),
+          cumplimientoEquipo: cumplimientoGrupo(otros, "vendidoUnidades"),
+          cumplimientoProyectadoEquipo: cumplimientoGrupo(otros, "proyectadoUnidades"),
           posicion:
             propio.resumen.articulos > 0
               ? otros
@@ -416,10 +433,8 @@ const getMetasVendedor = async (req, res) => {
           vendedoresConMetas: otros.length,
         },
         serieDiaria: serieDiaria(new Map([[vendedor.VENDEDOR, metasPor.get(vendedor.VENDEDOR) || []]]), ventasDia, per),
-        articulos: [...propio.lineas].sort(
-          (a, b) => (b.brechaValor || 0) - (a.brechaValor || 0) || b.brechaUnidades - a.brechaUnidades
-        ),
-      },
+        articulos: [...propio.lineas].sort((a, b) => b.brechaUnidades - a.brechaUnidades),
+      }),
       success: true,
       errors: [],
     });

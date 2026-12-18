@@ -11,7 +11,7 @@
 //     lo de ayer.
 //   - DESCUENTO_SOBRE_TOPE (ALTA): pedido/cotizacion de sus rutas esperando aprobacion de descuento
 //     (FR_PEDIDO_PENDIENTE ESTADO 'P', Fase 1b). Una por documento; valor = exceso en dinero.
-//   - MARGEN_BAJO (ALTA): vendedor con margen del mes (facturado ERP, 1ro a hoy) < MARGEN_MINIMO.
+//   - (MARGEN_BAJO se quito el 2026-12-16: el supervisor no ve utilidades. alertasMargen queda sin usar.)
 //   - META_EN_RIESGO (MEDIA): vendedor con cumplimiento de metas PROYECTADO al cierre del mes en curso
 //     menor a PORC_META_RIESGO (estado ROJO de /supervisor/metas). Solo desde el dia habil
 //     MIN_HABILES_META del mes (al inicio la proyeccion no dice nada).
@@ -39,7 +39,7 @@ const { tieneTablaPendiente, TABLA: TABLA_PENDIENTE, TABLA_LINEA: TABLA_PENDIENT
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const fallo = (res, mensaje) => res.send({ result: {}, success: false, errors: [mensaje] });
 const PRIORIDADES = ["ALTA", "MEDIA", "BAJA"];
-const TIPOS = ["SIN_SINCRONIZAR", "DESCUENTO_SOBRE_TOPE", "MARGEN_BAJO", "META_EN_RIESGO", "FUERA_UBICACION", "CLIENTE_DESATENDIDO", "VERSION_DESACTUALIZADA"];
+const TIPOS = ["SIN_SINCRONIZAR", "DESCUENTO_SOBRE_TOPE", "META_EN_RIESGO", "FUERA_UBICACION", "CLIENTE_DESATENDIDO", "VERSION_DESACTUALIZADA"];
 const CACHE_MS = 2 * 60 * 1000;
 const cache = new Map(); // usuarioId -> { hasta, data }
 
@@ -266,7 +266,6 @@ const calcularAlertas = async (uid) => {
   const fuentes = {
     sincronizacion: () => alertasSincronizacion(alcance, param, AHORA),
     descuento: () => alertasDescuento(alcance),
-    margen: () => alertasMargen(uid, param),
     metas: () => alertasMetas(uid, param),
     ubicacion: () => alertasUbicacion(uid, param),
     desatendidos: () => alertasDesatendidos(uid, param),

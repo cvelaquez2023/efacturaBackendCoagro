@@ -1,5 +1,9 @@
 //
-// Ruteo Supervisor - ventas y rentabilidad por vendedor (Fase 2, solo consulta).
+// Ruteo Supervisor - ventas por vendedor (Fase 2, solo consulta).
+// El supervisor NO ve montos en dinero (venta, descuentos, devoluciones, costo, ganancia, margen; decision
+// del 2026-12-16): las ventas se le muestran en UNIDADES. metricas() sigue calculando los montos para uso
+// interno (alertas), pero getVentas/getVentasVendedor responden solo con volumen() (unidades, facturas
+// y clientes). Tampoco el % de descuento: el descuento de cada pedido ya lo ve en Pedidos del dia.
 //
 // Fuente: lo FACTURADO en el ERP (CINCOH.FACTURA + FACTURA_LINEA, ANULADA = 'N'), por FACTURA.VENDEDOR:
 // todas las ventas del vendedor (ruteo y oficina), igual que las metas. F suma, D (devolucion) resta.
@@ -16,10 +20,14 @@
 // Vigencia: cada vendedor cuenta solo las facturas de los dias que estuvo en el equipo del supervisor
 // dentro del periodo (FR_EQUIPO_VENDEDOR.FECHA_DESDE/HASTA).
 //
-// GET /fr/supervisor/ventas?periodo=hoy|semana|mes|anio|rango&desde=&hasta=&equipoId=&orden=venta|ganancia|margen
+//   Unidades: SUM(FACTURA_LINEA.CANTIDAD); facturadas (F) - devueltas (D) = unidades netas.
+//
+// GET /fr/supervisor/ventas?periodo=hoy|semana|mes|anio|rango&desde=&hasta=&equipoId=&orden=unidades|facturas
 //   periodo default mes (1ro del mes a hoy); semana = lunes a hoy; rango exige desde/hasta (max 366 dias).
-// GET /fr/supervisor/ventas/:vendedor?(mismo periodo)&orden=venta|ganancia|margen|descuento&limit=50
-//   cascada, porArticulo, porCliente, bonificados y comparacion contra su equipo.
+// GET /fr/supervisor/ventas/:vendedor?(mismo periodo)&orden=unidades&limit=50
+//   cascada en unidades (facturadas -> devueltas -> netas), porArticulo, porCliente, bonificados y
+//   comparacion contra su equipo.
+// orden=venta se acepta como sinonimo de unidades (versiones anteriores de la app).
 
 const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../../config/mssql");
@@ -28,14 +36,15 @@ const { alcanceSupervisor } = require("../../utils/equipoSupervisor");
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const FECHA = /^\d{4}-\d{2}-\d{2}$/;
 const PERIODOS = ["hoy", "semana", "mes", "anio", "rango"];
-const ORDEN_LISTA = { venta: "ventaNeta", ganancia: "ganancia", margen: "margen" };
-const ORDEN_DETALLE = { ...ORDEN_LISTA, descuento: "descuentos" };
+const ORDEN_LISTA = { unidades: "unidades", venta: "unidades", facturas: "facturas" };
+const ORDEN_DETALLE = { unidades: "unidades", venta: "unidades" };
 const MAX_DIAS_RANGO = 366;
 const BONIFICADA = "('B', '1', 'S')";
 
 const fallo = (res, mensaje) => res.send({ result: {}, success: false, errors: [mensaje] });
 const usuarioId = (req) => req.mobile.usuario.usuario_id;
 const dinero = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const cantidad = (n) => Math.round((Number(n) || 0) * 10000) / 10000;
 const fechaValida = (f) => {
   if (!FECHA.test(f)) return false;
   const d = new Date(`${f}T00:00:00Z`);
@@ -108,7 +117,9 @@ const SUMAS = `
   SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'F' THEN ISNULL(L.DESC_TOT_LINEA, 0) + ISNULL(L.DESC_TOT_GENERAL, 0) ELSE 0 END) AS DESCUENTOS,
   SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN L.PRECIO_TOTAL - ISNULL(L.DESC_TOT_GENERAL, 0) ELSE 0 END) AS DEVOLUCIONES,
   SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN -1 ELSE 1 END * ISNULL(L.COSTO_TOTAL, 0)) AS COSTO,
-  SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN -1 ELSE 1 END * L.CANTIDAD) AS UNIDADES`;
+  SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN -1 ELSE 1 END * L.CANTIDAD) AS UNIDADES,
+  SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'F' THEN L.CANTIDAD ELSE 0 END) AS UNIDADES_FACTURADAS,
+  SUM(CASE WHEN FV.TIPO_DOCUMENTO = 'D' THEN L.CANTIDAD ELSE 0 END) AS UNIDADES_DEVUELTAS`;
 
 const metricas = (r = {}) => {
   const ventaBruta = dinero(r.VENTA_BRUTA);
@@ -126,6 +137,17 @@ const metricas = (r = {}) => {
     ganancia,
     margen: ventaNeta > 0 ? Math.round((ganancia / ventaNeta) * 1000) / 10 : null,
     porcDescuento: ventaBruta > 0 ? Math.round((descuentos / ventaBruta) * 1000) / 10 : null,
+  };
+};
+
+// Lo que SI ve el supervisor: unidades (ni montos ni % de descuento).
+const volumen = (r = {}) => {
+  const unidadesFacturadas = cantidad(r.UNIDADES_FACTURADAS);
+  const unidadesDevueltas = cantidad(r.UNIDADES_DEVUELTAS);
+  return {
+    unidades: cantidad(unidadesFacturadas - unidadesDevueltas),
+    unidadesFacturadas,
+    unidadesDevueltas,
   };
 };
 
@@ -165,7 +187,7 @@ const agregadosPorVendedor = async (intervalos) => {
 };
 
 const sumar = (lista) => {
-  const t = { VENTA_BRUTA: 0, DESCUENTOS: 0, DEVOLUCIONES: 0, COSTO: 0 };
+  const t = { VENTA_BRUTA: 0, DESCUENTOS: 0, DEVOLUCIONES: 0, COSTO: 0, UNIDADES_FACTURADAS: 0, UNIDADES_DEVUELTAS: 0 };
   for (const r of lista) for (const k of Object.keys(t)) t[k] += Number(r[k]) || 0;
   return t;
 };
@@ -175,7 +197,7 @@ const getVentas = async (req, res) => {
   try {
     const p = await resolverPeriodo(req.query);
     if (p.error) return fallo(res, p.error);
-    const orden = txt(req.query.orden || "venta").toLowerCase();
+    const orden = txt(req.query.orden || "unidades").toLowerCase();
     if (!ORDEN_LISTA[orden]) return fallo(res, `orden debe ser uno de: ${Object.keys(ORDEN_LISTA).join(", ")}`);
     const equipoId = txt(req.query.equipoId);
     if (equipoId && !/^\d+$/.test(equipoId)) return fallo(res, "equipoId debe ser un numero");
@@ -188,7 +210,7 @@ const getVentas = async (req, res) => {
     if (equipoId) vendedores = vendedores.filter((v) => String(v.EQUIPO_ID) === equipoId);
 
     const intervalos = intervalosDe(vendedores, p.desde, p.hasta);
-    const { filas, bonif } = await agregadosPorVendedor(intervalos);
+    const { filas } = await agregadosPorVendedor(intervalos);
     const equipoNombre = new Map(alcance.equipos.map((e) => [e.ID, e.NOMBRE]));
 
     // Una fila por vendedor (si estuvo en dos equipos del mismo supervisor, se queda el ultimo).
@@ -204,8 +226,7 @@ const getVentas = async (req, res) => {
         dias: intervalos
           .filter((i) => i.VENDEDOR === v.VENDEDOR)
           .map(({ DESDE, HASTA }) => ({ desde: DESDE, hasta: HASTA })),
-        ...metricas(f),
-        costoBonificados: bonif.get(v.VENDEDOR.toUpperCase()) || 0,
+        ...volumen(f),
         facturas: f.FACTURAS || 0,
         devolucionesDocs: f.DOCS_DEVOLUCION || 0,
         clientes: f.CLIENTES || 0,
@@ -213,20 +234,13 @@ const getVentas = async (req, res) => {
     });
 
     const totales = {
-      ...metricas(sumar([...filas.values()])),
-      costoBonificados: dinero([...bonif.values()].reduce((s, n) => s + n, 0)),
+      ...volumen(sumar([...filas.values()])),
       facturas: lista.reduce((s, v) => s + v.facturas, 0),
       vendedores: lista.length,
     };
     const promedioEquipo = {
-      margen: totales.margen,
-      porcDescuento: totales.porcDescuento,
-      ventaNetaPorVendedor: lista.length ? dinero(totales.ventaNeta / lista.length) : 0,
+      unidadesPorVendedor: lista.length ? cantidad(totales.unidades / lista.length) : 0,
     };
-    for (const v of lista) {
-      v.difMargenVsEquipo =
-        v.margen === null || totales.margen === null ? null : Math.round((v.margen - totales.margen) * 10) / 10;
-    }
     const campo = ORDEN_LISTA[orden];
     lista.sort((a, b) => (b[campo] ?? -Infinity) - (a[campo] ?? -Infinity));
 
@@ -235,7 +249,7 @@ const getVentas = async (req, res) => {
         periodo: p.periodo,
         desde: p.desde,
         hasta: p.hasta,
-        fuente: "Facturado en el ERP (sin IVA). No incluye pedidos aun no facturados.",
+        fuente: "Unidades facturadas en el ERP, menos devoluciones. No incluye pedidos aun no facturados.",
         equipos: equipoId ? alcance.equipos.filter((e) => String(e.ID) === equipoId) : alcance.equipos,
         totales,
         promedioEquipo,
@@ -255,7 +269,7 @@ const getVentasVendedor = async (req, res) => {
   try {
     const p = await resolverPeriodo(req.query);
     if (p.error) return fallo(res, p.error);
-    const orden = txt(req.query.orden || "venta").toLowerCase();
+    const orden = txt(req.query.orden || "unidades").toLowerCase();
     if (!ORDEN_DETALLE[orden]) return fallo(res, `orden debe ser uno de: ${Object.keys(ORDEN_DETALLE).join(", ")}`);
     let limit = parseInt(req.query.limit, 10);
     if (!Number.isInteger(limit) || limit < 1) limit = 50;
@@ -298,34 +312,29 @@ const getVentasVendedor = async (req, res) => {
       sequelize.query(
         `WITH ${cte}
          SELECT LTRIM(RTRIM(D.COD_ART)) AS ARTICULO, MAX(A.DESCRIPCION) AS DESCRIPCION,
-                SUM(D.CNT_MAX) AS UNIDADES, SUM(D.CNT_MAX * C.COSTO_UNIT) AS COSTO,
-                COUNT(DISTINCT FV.FACTURA) AS FACTURAS
+                SUM(D.CNT_MAX) AS UNIDADES, COUNT(DISTINCT FV.FACTURA) AS FACTURAS
            FROM FV
            JOIN COAGRO2.erpadmin.alFAC_DET_PED D ON D.NUM_PED = FV.PEDIDO AND D.ART_BON IN ${BONIFICADA}
-           CROSS APPLY (SELECT SUM(L.COSTO_TOTAL) / NULLIF(SUM(L.CANTIDAD), 0) AS COSTO_UNIT
-                          FROM COAGRO2.CINCOH.FACTURA_LINEA L
-                         WHERE L.FACTURA = FV.FACTURA AND L.TIPO_DOCUMENTO = 'F' AND L.ARTICULO = D.COD_ART) C
            LEFT JOIN COAGRO2.CINCOH.ARTICULO A ON A.ARTICULO = D.COD_ART
           WHERE FV.TIPO_DOCUMENTO = 'F'
           GROUP BY LTRIM(RTRIM(D.COD_ART))
-          ORDER BY SUM(D.CNT_MAX * C.COSTO_UNIT) DESC`,
+          ORDER BY SUM(D.CNT_MAX) DESC`,
         { replacements, type: QueryTypes.SELECT }
       ),
     ]);
 
     const fila = propio.filas.get(codigo) || {};
-    const m = metricas(fila);
-    const costoBonificados = propio.bonif.get(codigo) || 0;
-    const mEquipo = metricas(sumar([...equipo.filas.values()]));
+    const m = volumen(fila);
+    const mEquipo = volumen(sumar([...equipo.filas.values()]));
     const vendedoresEquipo = new Set(companeros.map((v) => v.VENDEDOR.toUpperCase())).size;
 
     const campo = ORDEN_DETALLE[orden];
     const ordenar = (lista) =>
       lista
-        .map(({ VENTA_BRUTA, DESCUENTOS, DEVOLUCIONES, COSTO, UNIDADES, ...resto }) => ({
+        // eslint-disable-next-line no-unused-vars
+        .map(({ VENTA_BRUTA, DESCUENTOS, DEVOLUCIONES, COSTO, UNIDADES, UNIDADES_FACTURADAS, UNIDADES_DEVUELTAS, ...resto }) => ({
           ...resto,
-          unidades: Math.round((Number(UNIDADES) || 0) * 10000) / 10000,
-          ...metricas({ VENTA_BRUTA, DESCUENTOS, DEVOLUCIONES, COSTO }),
+          ...volumen({ UNIDADES_FACTURADAS, UNIDADES_DEVUELTAS }),
         }))
         .sort((a, b) => (b[campo] ?? -Infinity) - (a[campo] ?? -Infinity));
     const articulos = ordenar(porArticulo);
@@ -336,7 +345,7 @@ const getVentasVendedor = async (req, res) => {
         periodo: p.periodo,
         desde: p.desde,
         hasta: p.hasta,
-        fuente: "Facturado en el ERP (sin IVA). No incluye pedidos aun no facturados.",
+        fuente: "Unidades facturadas en el ERP, menos devoluciones. No incluye pedidos aun no facturados.",
         vendedor: {
           VENDEDOR: suyos[0].VENDEDOR,
           NOMBRE: suyos[0].NOMBRE,
@@ -346,26 +355,17 @@ const getVentasVendedor = async (req, res) => {
           devolucionesDocs: fila.DOCS_DEVOLUCION || 0,
           clientes: fila.CLIENTES || 0,
         },
-        totales: { ...m, costoBonificados },
-        // De la venta a la ganancia. costoBonificados es parte de costo (se muestra aparte).
+        totales: m,
+        // En unidades: facturadas -> devueltas -> netas (el supervisor no ve montos).
         cascada: [
-          { concepto: "VENTA_BRUTA", monto: m.ventaBruta },
-          { concepto: "DESCUENTOS", monto: -m.descuentos },
-          { concepto: "DEVOLUCIONES", monto: -m.devoluciones },
-          { concepto: "VENTA_NETA", monto: m.ventaNeta, subtotal: true },
-          { concepto: "COSTO_VENDIDO", monto: -dinero(m.costo - costoBonificados) },
-          { concepto: "COSTO_BONIFICADOS", monto: -costoBonificados },
-          { concepto: "GANANCIA", monto: m.ganancia, subtotal: true },
+          { concepto: "UNIDADES_FACTURADAS", unidades: m.unidadesFacturadas },
+          { concepto: "UNIDADES_DEVUELTAS", unidades: -m.unidadesDevueltas },
+          { concepto: "UNIDADES_NETAS", unidades: m.unidades, subtotal: true },
         ],
         vsEquipo: {
           vendedores: vendedoresEquipo,
-          margenVendedor: m.margen,
-          margenEquipo: mEquipo.margen,
-          difMargen: m.margen === null || mEquipo.margen === null ? null : Math.round((m.margen - mEquipo.margen) * 10) / 10,
-          porcDescuentoVendedor: m.porcDescuento,
-          porcDescuentoEquipo: mEquipo.porcDescuento,
-          ventaNetaVendedor: m.ventaNeta,
-          ventaNetaPromedioEquipo: vendedoresEquipo ? dinero(mEquipo.ventaNeta / vendedoresEquipo) : 0,
+          unidadesVendedor: m.unidades,
+          unidadesPromedioEquipo: vendedoresEquipo ? cantidad(mEquipo.unidades / vendedoresEquipo) : 0,
         },
         porArticulo: { total: articulos.length, filas: articulos.slice(0, limit) },
         porCliente: { total: clientes.length, filas: clientes.slice(0, limit) },
@@ -373,7 +373,6 @@ const getVentasVendedor = async (req, res) => {
           ARTICULO: b.ARTICULO,
           DESCRIPCION: b.DESCRIPCION,
           unidades: Number(b.UNIDADES) || 0,
-          costo: dinero(b.COSTO),
           facturas: b.FACTURAS,
         })),
       },
