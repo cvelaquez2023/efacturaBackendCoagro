@@ -706,7 +706,9 @@ const getSyncCobros = async (req, res) => {
 //   - erpadmin.AGENTE_ASOC_RT / AGENTE_RT -> vendedor del ERP de ese agente y su nombre
 //
 // Filtro: ISNULL(DOC_PRO, 'N') = 'N' (al aplicarlo control pasa a 'S' y el saldo de PEN_COB ya lo
-// trae descontado) y HandHeld distinta a la del token (los suyos la app ya los tiene).
+// trae descontado) y HandHeld distinta a la del token (los suyos la app ya los tiene). Ademas no van
+// los que Softland ya aplico aunque sigan en 'N' (CINCOH.AUXILIAR_CC, ver pendienteSegunSoftland);
+// MONTO puede venir menor que el recibo si Softland lo aplico en parte.
 // alCXC_ENC_DEP no tiene columna de anulacion: un recibo con DOC_PRO distinto de 'N' no viene.
 //
 // COD_ZON: ENC_DEP no guarda ruta, sale de la handheld del recibo (RUTA_ASIGNADA_RT activa); si
@@ -718,6 +720,94 @@ const getSyncCobros = async (req, res) => {
 // Una fila por recibo (CTA_BCO + NUM_DEP) y documento; MONTO = MON_EFE + MON_CHE + MON_DEP + MON_TRA
 // de sus lineas, en la moneda IND_MON del recibo. FEC_DEP 'YYYY-MM-DD HH:MM:SS'. Sin abonos -> [].
 //
+// Regla para recibos que control ya aplico en Softland pero dejo con DOC_PRO 'N' (la usan /cobrosOtros
+// y /recibosPendientes). Sin ella la app los resta del saldo de alCXC_PEN_COB, que ya los trae
+// descontados, y la factura sale "Cobrada" teniendo saldo.
+// Por factura: los recibos pendientes (DOC_PRO 'N', de TODAS las handhelds) del mas antiguo al mas nuevo,
+// y los depositos que Softland le aplico (CINCOH.AUXILIAR_CC: TIPO_DEBITO 'FAC', TIPO_CREDITO 'DEP';
+// las notas de credito no cuentan. DEBITO = factura, MONTO_DEBITO). Un deposito solo cubre recibos
+// hechos antes de que se grabara (CreateDate >= FEC_DEP) y cubre primero el mas antiguo; cada peso se
+// usa una vez. CreateDate y no FECHA: FECHA es la fecha contable que pone control (la del recibo, sin
+// hora: 2026-12-05 00:00 para un recibo de las 08:05 de ese dia, que con FECHA no se veria aplicado).
+// Aproximado: un pago de otro origen (p. ej. en oficina) grabado despues del recibo tambien lo cubre;
+// en ese caso la factura se ve con mas saldo del real, nunca como cobrada. Montos en la moneda del
+// recibo y de la factura (alCXC_PEN_COB es toda 'L').
+// recibos: [{ NUM_DOC, CTA_BCO, NUM_DEP, FEC_DEP, MONTO }]; aplicaciones: [{ NUM_DOC, FECHA, MONTO }].
+// Devuelve Map 'CTA_BCO|NUM_DEP|NUM_DOC' -> monto de esa linea que Softland aun no cubre.
+const claveLineaRecibo = (cta, dep, doc) => `${cta}|${dep}|${doc}`;
+const repartirAplicadosSoftland = (recibos, aplicaciones) => {
+  const porDoc = new Map();
+  for (const x of aplicaciones) {
+    if (!porDoc.has(x.NUM_DOC)) porDoc.set(x.NUM_DOC, []);
+    porDoc.get(x.NUM_DOC).push({ fecha: x.FECHA, resto: Number(x.MONTO || 0) });
+  }
+  const orden = [...recibos].sort(
+    (a, b) =>
+      a.NUM_DOC.localeCompare(b.NUM_DOC) ||
+      a.FEC_DEP.localeCompare(b.FEC_DEP) ||
+      a.NUM_DEP.localeCompare(b.NUM_DEP) ||
+      a.CTA_BCO.localeCompare(b.CTA_BCO)
+  );
+  const faltante = new Map();
+  for (const r of orden) {
+    let falta = Number(r.MONTO || 0);
+    for (const x of porDoc.get(r.NUM_DOC) || []) {
+      if (falta <= 0.005) break;
+      if (x.resto <= 0.005 || x.fecha < r.FEC_DEP) continue;
+      const toma = Math.min(x.resto, falta);
+      falta -= toma;
+      x.resto -= toma;
+    }
+    faltante.set(claveLineaRecibo(r.CTA_BCO, r.NUM_DEP, r.NUM_DOC), Math.max(0, Math.round(falta * 100) / 100));
+  }
+  return faltante;
+};
+
+// Aplica la regla a las facturas docs: lee los recibos pendientes de esas facturas (todas las
+// handhelds, para que el reparto respete el orden real) y los depositos de Softland desde el mas
+// antiguo. Devuelve el Map de repartirAplicadosSoftland (vacio si no hay recibos). Si la consulta falla
+// devuelve un Map vacio (se registra en el log): los endpoints responden como antes de la regla, en vez
+// de detener "Cargar datos" en la app (recibosPendientes no tiene respaldo en la app).
+const pendienteSegunSoftland = async (docs) => {
+  try {
+    return await calcularPendienteSoftland(docs);
+  } catch (e) {
+    console.log("No se pudo aplicar la regla de Softland a los recibos pendientes:", e.message);
+    return new Map();
+  }
+};
+
+const calcularPendienteSoftland = async (docs) => {
+  if (!docs.length) return new Map();
+  const recibos = await porLotes(docs, (lote) =>
+    sequelize.query(
+      `SELECT LTRIM(RTRIM(D.NUM_DOC)) AS NUM_DOC, LTRIM(RTRIM(E.CTA_BCO)) AS CTA_BCO,
+              LTRIM(RTRIM(E.NUM_DEP)) AS NUM_DEP, CONVERT(varchar(19), E.FEC_DEP, 120) AS FEC_DEP,
+              CAST(SUM(ISNULL(D.MON_EFE, 0) + ISNULL(D.MON_CHE, 0) + ISNULL(D.MON_DEP, 0)
+                       + ISNULL(D.MON_TRA, 0)) AS float) AS MONTO
+         FROM COAGRO2.erpadmin.alCXC_DET_DEP D
+         JOIN COAGRO2.erpadmin.alCXC_ENC_DEP E ON E.NUM_DEP = D.NUM_DEP AND E.CTA_BCO = D.CTA_BCO
+        WHERE ISNULL(E.DOC_PRO, 'N') = 'N' AND D.NUM_DOC IN (:lote)
+        GROUP BY D.NUM_DOC, E.CTA_BCO, E.NUM_DEP, E.FEC_DEP`,
+      { replacements: { lote }, type: QueryTypes.SELECT }
+    )
+  );
+  if (!recibos.length) return new Map();
+  const desde = recibos.reduce((min, r) => (r.FEC_DEP < min ? r.FEC_DEP : min), recibos[0].FEC_DEP);
+  const aplicaciones = await porLotes([...new Set(recibos.map((r) => r.NUM_DOC))], (lote) =>
+    sequelize.query(
+      `SELECT LTRIM(RTRIM(A.DEBITO)) AS NUM_DOC, CONVERT(varchar(19), A.CreateDate, 120) AS FECHA,
+              CAST(A.MONTO_DEBITO AS float) AS MONTO
+         FROM COAGRO2.CINCOH.AUXILIAR_CC A
+        WHERE A.TIPO_DEBITO = 'FAC' AND A.TIPO_CREDITO = 'DEP' AND A.DEBITO IN (:lote)
+          AND A.CreateDate >= CONVERT(datetime, :desde, 120)
+        ORDER BY A.DEBITO, A.CreateDate`,
+      { replacements: { lote, desde }, type: QueryTypes.SELECT }
+    )
+  );
+  return repartirAplicadosSoftland(recibos, aplicaciones);
+};
+
 const getSyncCobrosOtros = async (req, res) => {
   try {
     const handheld = String((req.mobile.handheld && req.mobile.handheld.HANDHELD) || "").trim();
@@ -751,7 +841,17 @@ const getSyncCobrosOtros = async (req, res) => {
       { replacements: { handheld, rutas }, type: QueryTypes.SELECT }
     );
 
-    res.send({ result: { abonos }, success: true, errors: [] });
+    // Regla de Softland (pendienteSegunSoftland): lo que control ya aplico no va; lo aplicado en
+    // parte va con lo que falta.
+    const faltante = await pendienteSegunSoftland([...new Set(abonos.map((a) => a.NUM_DOC))]);
+    const pendientes = abonos
+      .map((a) => {
+        const falta = faltante.get(claveLineaRecibo(a.CTA_BCO, a.NUM_DEP, a.NUM_DOC));
+        return falta === undefined ? a : { ...a, MONTO: falta };
+      })
+      .filter((a) => Number(a.MONTO) > 0.005);
+
+    res.send({ result: { abonos: pendientes }, success: true, errors: [] });
   } catch (error) {
     console.log(error);
     res.send({
@@ -1831,7 +1931,9 @@ const getSyncCuentasBanco = async (req, res) => {
 //   - erpadmin.cliente            -> NOM_CLT
 //
 // Filtro: ISNULL(DOC_PRO, 'N') = 'N' (pendiente; los 'S' ya los aplico control y no se envian) y
-// HandHeld = la handheld del token. No se filtra por ruta: el recibo es de la handheld.
+// HandHeld = la handheld del token. No se filtra por ruta: el recibo es de la handheld. Tampoco va una
+// parte (CTA_BCO + NUM_DEP) que Softland ya aplico por completo aunque siga en 'N' (CINCOH.AUXILIAR_CC,
+// ver pendienteSegunSoftland): la app la da por aplicada como si control la hubiera marcado 'S'.
 //
 // Cliente y ruta: ENC/DET no los guardan; salen de NUM_DOC. Primero alCXC_PEN_COB y, si el documento
 // ya se cancelo, alFAC_ENC_HIST_FAC (la misma tabla de /historialFacturasRuta), que no tiene
@@ -1906,10 +2008,22 @@ const getSyncRecibosPendientes = async (req, res) => {
       if (!lineasPorRecibo.has(k)) lineasPorRecibo.set(k, []);
       lineasPorRecibo.get(k).push(l);
     }
-    const recibos = encabezados.map((e) => ({
-      ...e,
-      lineas: lineasPorRecibo.get(`${e.NUM_DEP}|${e.CTA_BCO}`) || [],
-    }));
+    // Regla de Softland (pendienteSegunSoftland): una parte cuyas lineas ya cubrio Softland por completo
+    // no se manda, y la app la marca aplicada (DOC_PRO 'S', ver depositos.sincronizarRecibos en la app).
+    // Una parte cubierta solo en parte se manda completa: la app descuenta por parte del recibo.
+    const faltante = await pendienteSegunSoftland([...new Set(lineas.map((l) => l.NUM_DOC).filter(Boolean))]);
+    const aplicadaEnSoftland = (e, ls) =>
+      ls.length > 0 &&
+      ls.every((l) => {
+        const falta = faltante.get(claveLineaRecibo(e.CTA_BCO, e.NUM_DEP, l.NUM_DOC));
+        return falta !== undefined && falta <= 0.005;
+      });
+    const recibos = encabezados
+      .map((e) => ({
+        ...e,
+        lineas: lineasPorRecibo.get(`${e.NUM_DEP}|${e.CTA_BCO}`) || [],
+      }))
+      .filter((e) => !aplicadaEnSoftland(e, e.lineas));
 
     res.send({
       result: { recibos },
