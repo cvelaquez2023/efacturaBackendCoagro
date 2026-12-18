@@ -1,7 +1,7 @@
 //
 // Ruteo Supervisor - bandeja de aprobaciones (app movil del Supervisor, en linea).
 // Solo documentos de su alcance HOY (utils/equipoSupervisor):
-//   - Recibos de cobro (alCXC_ENC_DEP, APROBADO null): por HandHeld (el recibo no guarda ruta).
+// (Los recibos de cobro NO los aprueba el supervisor, sino otro departamento: decision 2026-12-16.)
 //   - Notas de credito (alFAC_ENC_DEV, APROBADO null): por COD_ZON en sus rutas.
 //   - Cotizaciones (alFAC_ENC_PED TIP_DOC 'C'): SOLO consulta, no se aprueban.
 //   - Descuentos sobre el tope (Fase 1b; FR_PEDIDO_PENDIENTE ESTADO 'P'): por COD_ZON en sus rutas. Requiere
@@ -9,13 +9,13 @@
 //     se rechazan (controllers/fr/pedidoPendiente.js).
 // Los demas sin rechazo: aprobar = APROBADO 'S' (docs/fr-aprobacion-doc.sql), igual que la web.
 //
-// GET /fr/supervisor/aprobaciones?tipo=recibo|notaCredito|cotizacion|descuento&dias=30&vendedor=&page=&limit=
-//   Siempre trae `conteo` { recibo, notaCredito, cotizacion, descuento } (pendientes; cotizaciones del periodo).
-//   Sin tipo: las cuatro listas con los primeros `limit` (default 20). Con tipo: solo esa lista, paginada.
-//   dias: hacia atras desde hoy (1..180, default 30) por FEC_DEP / FEC_DEV / FEC_PED / FECHA_RECIBIDO.
+// GET /fr/supervisor/aprobaciones?tipo=notaCredito|cotizacion|descuento&dias=30&vendedor=&page=&limit=
+//   Siempre trae `conteo` { notaCredito, cotizacion, descuento } (pendientes; cotizaciones del periodo).
+//   Sin tipo: las tres listas con los primeros `limit` (default 20). Con tipo: solo esa lista, paginada.
+//   dias: hacia atras desde hoy (1..180, default 30) por FEC_DEV / FEC_PED / FECHA_RECIBIDO.
 //
 // El detalle, el comprobante, los PDF y el aprobar reutilizan los controllers de la web
-// (deposito, depositoComprobante, reciboPdf, notaCredito, pedido, cotizacionPdf) despues de
+// (notaCredito, pedido, cotizacionPdf, pedidoPendiente) despues de
 // validar con los middlewares de este archivo que el documento es de su equipo.
 
 const { QueryTypes } = require("sequelize");
@@ -27,7 +27,7 @@ const { tieneTablaPendiente, TABLA: TABLA_PENDIENTE, TABLA_LINEA: TABLA_PENDIENT
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const fallo = (res, mensaje) => res.send({ result: {}, success: false, errors: [mensaje] });
-const TIPOS = ["recibo", "notaCredito", "cotizacion", "descuento"];
+const TIPOS = ["notaCredito", "cotizacion", "descuento"];
 const DIAS_DEFAULT = 30;
 const DIAS_MAX = 180;
 
@@ -53,27 +53,8 @@ const alcanceFiltrado = async (req, vendedor) => {
   };
 };
 
-// Consultas por tipo: tabla + WHERE comun (conteo y lista) + SELECT/JOIN de la lista. Ninguna se arma si no hay rutas/handhelds.
+// Consultas por tipo: tabla + WHERE comun (conteo y lista) + SELECT/JOIN de la lista. Ninguna se arma si no hay rutas.
 const CONSULTAS = {
-  recibo: {
-    vacia: (a) => !a.handhelds.length,
-    tabla: "COAGRO2.erpadmin.alCXC_ENC_DEP E",
-    where: `E.APROBADO IS NULL AND E.HandHeld IN (:handhelds)
-            AND E.FEC_DEP >= DATEADD(day, 0 - :dias, CAST(GETDATE() AS date))`,
-    select: `SELECT E.CONSEC_DEP, LTRIM(RTRIM(E.NUM_DEP)) AS NUM_DEP, LTRIM(RTRIM(E.COD_CIA)) AS COD_CIA,
-                    LTRIM(RTRIM(E.CTA_BCO)) AS CTA_BCO, LTRIM(RTRIM(C.NOM_CTA)) AS NOM_CTA,
-                    ISNULL(E.MON_DEP, 0) AS MON_DEP, CONVERT(varchar(19), E.FEC_DEP, 120) AS FEC_DEP,
-                    LTRIM(RTRIM(E.NOTAS)) AS NOTAS, ISNULL(LTRIM(RTRIM(E.DOC_PRO)), 'N') AS DOC_PRO,
-                    LTRIM(RTRIM(E.HandHeld)) AS HANDHELD,
-                    (SELECT COUNT(*) FROM COAGRO2.erpadmin.alCXC_DET_DEP D
-                      WHERE D.NUM_DEP = E.NUM_DEP AND D.CTA_BCO = E.CTA_BCO) AS LINEAS,
-                    CASE WHEN EXISTS (SELECT 1 FROM COAGRO2.erpadmin.FR_DEPOSITO_COMPROBANTE K
-                                       WHERE K.CTA_BCO = E.CTA_BCO AND K.NUM_DEP = E.NUM_DEP)
-                         THEN 'S' ELSE 'N' END AS COMPROBANTE`,
-    join: `LEFT JOIN COAGRO2.erpadmin.alCXC_CTA_BCO C
-             ON C.COD_CIA = E.COD_CIA AND C.COD_BCO = E.COD_BCO AND C.CTA_BCO = E.CTA_BCO`,
-    orden: "ORDER BY E.FEC_DEP DESC, E.CONSEC_DEP DESC",
-  },
   notaCredito: {
     vacia: (a) => !a.codigosRuta.length,
     tabla: "COAGRO2.erpadmin.alFAC_ENC_DEV E",
@@ -117,17 +98,15 @@ const CONSULTAS = {
   },
 };
 const CLAVE_LISTA = {
-  recibo: "recibos",
   notaCredito: "notasCredito",
   cotizacion: "cotizaciones",
   descuento: "descuentos",
 };
 
-// Agrega datos para la app: vendedores de la handheld del recibo, motivo de la NC, vendedor de la ruta.
+// Agrega datos para la app: motivo de la NC, vendedor de la ruta.
 const completar = (tipo, filas, a) => {
   const vendedorDeRuta = new Map(a.alcance.rutas.map((r) => [r.RUTA.toUpperCase(), r.VENDEDOR]));
   return filas.map((f) => {
-    if (tipo === "recibo") return { ...f, VENDEDORES: [...(a.vendedoresPorHh.get(f.HANDHELD) || [])] };
     const extra = { VENDEDOR: vendedorDeRuta.get(txt(f.COD_ZON).toUpperCase()) || null };
     if (tipo === "notaCredito") extra.MOTIVO = MOTIVOS_NC[txt(f.COD_MODIFICACION)] || null;
     return { ...f, ...extra };
@@ -206,30 +185,6 @@ const getAprobaciones = async (req, res) => {
 
 // ---- Middlewares de alcance: el documento debe ser del equipo del supervisor (hoy). ----
 
-// /aprobaciones/recibo/:consecDep...  -> la HandHeld del recibo debe ser de su equipo.
-const reciboDelEquipo = async (req, res, next) => {
-  try {
-    const consecDep = txt(req.params.consecDep);
-    if (!/^\d+$/.test(consecDep)) return fallo(res, "consecDep debe ser un numero");
-    const [[recibo], alcance] = await Promise.all([
-      sequelize.query(
-        `SELECT LTRIM(RTRIM(NUM_DEP)) AS NUM_DEP, LTRIM(RTRIM(HandHeld)) AS HANDHELD
-           FROM COAGRO2.erpadmin.alCXC_ENC_DEP WHERE CONSEC_DEP = :consecDep`,
-        { replacements: { consecDep: Number(consecDep) }, type: QueryTypes.SELECT }
-      ),
-      alcanceSupervisor(usuarioId(req)),
-    ]);
-    if (!recibo) return fallo(res, `No existe el recibo ${consecDep}`);
-    if (!alcance.handhelds.some((h) => mismo(h, recibo.HANDHELD))) {
-      return fallo(res, `El recibo ${recibo.NUM_DEP} no es de su equipo`);
-    }
-    next();
-  } catch (error) {
-    console.log(error);
-    fallo(res, "Error al validar el recibo");
-  }
-};
-
 // /aprobaciones/notaCredito/:cia/:ruta/:notaCredito...  -> la ruta debe ser de su equipo.
 const notaCreditoDelEquipo = async (req, res, next) => {
   try {
@@ -293,7 +248,6 @@ const descuentoDelEquipo = async (req, res, next) => {
 module.exports = {
   getAprobaciones,
   descuentoDelEquipo,
-  reciboDelEquipo,
   notaCreditoDelEquipo,
   cotizacionDelEquipo,
 };

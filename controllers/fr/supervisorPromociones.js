@@ -14,11 +14,11 @@
 // Por origen:
 //   ventaLista   = MON_TOT + rebaja del precio especial (lo que valdria a precio de lista)
 //   descuento    = MON_DSC + rebaja                    ventaNeta = MON_TOT - MON_DSC (sin IVA)
-//   costoVendido = cantidad x CINCOH.ARTICULO.COSTO_PROM_LOC de las vendidas; costoRegalado igual de las 'B'
-//   ganancia     = ventaNeta - costoVendido - costoRegalado; margen % = ganancia / ventaNeta
-// (estimado: costo promedio actual, y el pedido aun puede no facturarse).
+//   unidadesRegaladas = cantidad de las lineas 'B'.
+// El supervisor NO ve utilidades (costo, ganancia, margen; decision del 2026-12-16): metricas() aun las
+// calcula, pero no se ordena por ellas y middleware/sinUtilidades las quita de la respuesta.
 //
-// GET /fr/supervisor/promociones?periodo=hoy|semana|mes|anio|rango&desde=&hasta=&vendedor=&orden=venta|descuento|regalo|margen
+// GET /fr/supervisor/promociones?periodo=hoy|semana|mes|anio|rango&desde=&hasta=&vendedor=&orden=venta|descuento|regalo
 //   totales, promociones[] (FR_PROMOCION) y otrosOrigenes[] (condiciones del cliente, DESCUENTO_CLIART,
 //   descuento general del cliente, sin origen).
 // GET /fr/supervisor/promociones/:id?(mismo periodo)
@@ -37,7 +37,8 @@ const fallo = (res, mensaje) => res.send({ result: {}, success: false, errors: [
 const usuarioId = (req) => req.mobile.usuario.usuario_id;
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const mismo = (a, b) => txt(a).toUpperCase() === txt(b).toUpperCase();
-const ORDENES = { venta: "ventaNeta", descuento: "descuento", regalo: "costoRegalado", margen: "margen" };
+// regalo = unidades regaladas (no su costo).
+const ORDENES = { venta: "ventaNeta", descuento: "descuento", regalo: "unidadesRegaladas" };
 const NOMBRE_ORIGEN = {
   CONDICION: "Condicion del cliente",
   DESCUENTO_CLIART: "Descuento cliente/articulo",
@@ -46,7 +47,7 @@ const NOMBRE_ORIGEN = {
 };
 const CACHE_MS = 5 * 60 * 1000;
 const AVISO =
-  "Calculado con la configuracion actual de promociones y condiciones; ganancia y margen son estimados (costo promedio)";
+  "Calculado con la configuracion actual de promociones y condiciones";
 
 const porLotes = async (lista, fn, tam = 1000) => {
   const salida = [];
@@ -319,7 +320,7 @@ const getPromocionEfectividad = async (req, res) => {
       .sort((a, b) => b.ventaNeta - a.ventaNeta);
     const porArticulo = [...agrupar(filas, (f) => f.COD_ART).values()]
       .map((fa) => ({ COD_ART: fa[0].COD_ART, DES_ART: fa[0].DES_ART, ...metricas(fa) }))
-      .sort((a, b) => b.ventaNeta - a.ventaNeta || b.costoRegalado - a.costoRegalado);
+      .sort((a, b) => b.ventaNeta - a.ventaNeta || b.unidadesRegaladas - a.unidadesRegaladas);
     const pedidos = [...agrupar(filas, (f) => `${f.COD_CIA}|${f.NUM_PED}`).values()]
       .map((fp) => {
         const f = fp[0];

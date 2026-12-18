@@ -5,45 +5,54 @@
 const { Router } = require("express");
 const mobileSession = require("../../middleware/mobileSession");
 const checkRol = require("../../middleware/rol");
-const { getAlcance, getTablero, getTableroRuta } = require("../../controllers/fr/supervisor");
+const sinUtilidades = require("../../middleware/sinUtilidades");
+const {
+  getAlcance,
+  getTablero,
+  getTableroRuta,
+  getFueraProgramacion,
+  getPedidosDia,
+  pedidoDelEquipo,
+} = require("../../controllers/fr/supervisor");
 
 const router = Router();
+// Los supervisores no ven costo, ganancia ni margen: se quitan de toda respuesta (middleware/sinUtilidades).
+router.use(sinUtilidades);
 const soloSupervisor = [mobileSession, checkRol(["Supervisor"])];
 
 router.get("/alcance", soloSupervisor, getAlcance);
 router.get("/tablero", soloSupervisor, getTablero);
 router.get("/tablero/:ruta", soloSupervisor, getTableroRuta);
+router.get("/fueraProgramacion", soloSupervisor, getFueraProgramacion);
+router.get("/pedidos", soloSupervisor, getPedidosDia);
 
 // Bandeja de aprobaciones. Detalle/PDF/aprobar reutilizan los controllers de la web despues de
 // validar que el documento es de su equipo (controllers/fr/supervisorAprobaciones.js).
 const {
   getAprobaciones,
-  reciboDelEquipo,
   notaCreditoDelEquipo,
   cotizacionDelEquipo,
   descuentoDelEquipo,
 } = require("../../controllers/fr/supervisorAprobaciones");
-const { getDeposito, aprobarDeposito } = require("../../controllers/fr/deposito");
-const { getComprobante } = require("../../controllers/fr/depositoComprobante");
-const { getReciboPdf } = require("../../controllers/fr/reciboPdf");
 const { getNotaCredito, aprobarNotaCredito } = require("../../controllers/fr/notaCredito");
 const { getPedido } = require("../../controllers/fr/pedido");
 const { getCotizacionPdf } = require("../../controllers/fr/cotizacionPdf");
 
-const recibo = [...soloSupervisor, reciboDelEquipo];
 const notaCredito = [...soloSupervisor, notaCreditoDelEquipo];
 const cotizacion = [...soloSupervisor, cotizacionDelEquipo];
 
 router.get("/aprobaciones", soloSupervisor, getAprobaciones);
-router.get("/aprobaciones/recibo/:consecDep", recibo, getDeposito);
-router.get("/aprobaciones/recibo/:consecDep/comprobante", recibo, getComprobante);
-router.get("/aprobaciones/recibo/:consecDep/pdf", recibo, getReciboPdf);
-router.put("/aprobaciones/recibo/:consecDep/aprobar", recibo, aprobarDeposito);
+// (Sin recibos: los aprueba otro departamento, no el supervisor.)
 router.get("/aprobaciones/notaCredito/:cia/:ruta/:notaCredito", notaCredito, getNotaCredito);
 router.put("/aprobaciones/notaCredito/:cia/:ruta/:notaCredito/aprobar", notaCredito, aprobarNotaCredito);
 // Cotizaciones: solo consulta (no se aprueban).
 router.get("/aprobaciones/cotizacion/:cia/:pedido", cotizacion, getPedido);
 router.get("/aprobaciones/cotizacion/:cia/:pedido/pdf", cotizacion, getCotizacionPdf);
+
+// Pedidos y cotizaciones del dia (tarjetas del tablero): detalle y PDF de uno de su equipo.
+const pedidoEquipo = [...soloSupervisor, pedidoDelEquipo];
+router.get("/pedidos/:cia/:pedido", pedidoEquipo, getPedido);
+router.get("/pedidos/:cia/:pedido/pdf", pedidoEquipo, getCotizacionPdf);
 // Fase 1b: descuentos sobre el tope (FR_PEDIDO_PENDIENTE). Se aprueban o rechazan.
 const {
   getPedidoPendiente,

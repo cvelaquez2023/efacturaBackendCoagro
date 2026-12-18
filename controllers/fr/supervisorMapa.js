@@ -7,7 +7,11 @@
 //   (CLIENTE_UBICACION de esa ruta; si no, la de otra ruta) y la distancia en metros. Estado de cada visita:
 //     OK | FUERA_UBICACION (> METROS_FUERA_UBICACION) | SIN_GPS | CLIENTE_SIN_UBICACION
 //   pendientes = clientes programados ese dia (RUTA_CLIENTE) sin visita, SOLO de las rutas con actividad
-//   (igual que el tablero: las rutas son por semana y aun no hay regla de que semana toca).
+//   (igual que el tablero: las rutas son por semana y aun no hay regla de que semana toca). Con ?ruta= la
+//   ruta elegida cuenta siempre (sus programados del dia, toque o no esta semana).
+//   Resumen: programados = clientes de las rutas que cuentan hoy; visitadosProgramados = de esos, los
+//   visitados (programados = visitadosProgramados + pendientes); fueraProgramacion = clientes visitados que
+//   no estan en esa lista (otro dia u otra ruta que no toca esta semana). clientesVisitados = ambos.
 //   Vendedores = vigentes en `fecha`; sin filtros trae todo su alcance.
 //
 // GET /fr/supervisor/clientesDesatendidos?dias=&vendedor=&ruta=&page=&limit=
@@ -24,7 +28,7 @@ const { parametrosSupervisor } = require("../../utils/parametrosSupervisor");
 const { distanciaMetros, coordenadaValida } = require("../../utils/geo");
 const { getPaginacion } = require("../../utils/paginacion");
 const { resolverFecha } = require("./supervisor");
-const { semanasPorRuta, rutaEnSemana } = require("../../utils/rutaSemana");
+const { semanasPorRuta, rutaEnSemana, semanaDelMes } = require("../../utils/rutaSemana");
 
 const txt = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const mismo = (a, b) => txt(a).toUpperCase() === txt(b).toUpperCase();
@@ -110,11 +114,14 @@ const datosMapa = async (uid, query = {}) => {
 
   const vendedorDeRuta = new Map(rutas.map((r) => [r.RUTA.toUpperCase(), r.VENDEDOR]));
   // Rutas cuyos pendientes cuentan hoy: las programadas en la semana (FR_RUTA_SEMANA, Fase 3); sin esa
-  // tabla, el interino de las rutas con actividad (visitas) del dia.
+  // tabla, el interino de las rutas con actividad (visitas) del dia. Si se eligio UNA ruta (?ruta=),
+  // cuenta siempre: se ven los clientes que tiene programados ese dia aunque no toque esta semana.
   const semanas = await semanasPorRuta();
-  const rutasConActividad = semanas.size
-    ? new Set(codigosRuta.filter((r) => rutaEnSemana(semanas, r, f.fecha)).map((r) => r.toUpperCase()))
-    : new Set(visitas.map((v) => v.RUTA.toUpperCase()));
+  const rutasConActividad = txt(query.ruta)
+    ? new Set(codigosRuta.map((r) => r.toUpperCase()))
+    : semanas.size
+      ? new Set(codigosRuta.filter((r) => rutaEnSemana(semanas, r, f.fecha)).map((r) => r.toUpperCase()))
+      : new Set(visitas.map((v) => v.RUTA.toUpperCase()));
   const visitadoEn = new Set(visitas.map((v) => `${v.RUTA.toUpperCase()}|${v.CLIENTE}`));
 
   const visitasOut = visitas.map((v) => {
@@ -168,9 +175,17 @@ const datosMapa = async (uid, query = {}) => {
     });
 
   const programadosActivos = programados.filter((p) => rutasConActividad.has(p.RUTA.toUpperCase())).length;
+  // Clientes programados que cuentan hoy (ruta|cliente).
+  const programadoHoy = new Set(
+    programados.filter((p) => rutasConActividad.has(p.RUTA.toUpperCase())).map((p) => `${p.RUTA.toUpperCase()}|${p.CLIENTE}`)
+  );
   const resumir = (vs, pend, prog) => ({
     visitas: vs.length,
     clientesVisitados: new Set(vs.map((v) => v.CLIENTE)).size,
+    visitadosProgramados: Math.max(0, prog - pend.length),
+    fueraProgramacion: new Set(
+      vs.filter((v) => !programadoHoy.has(`${v.RUTA.toUpperCase()}|${v.CLIENTE}`)).map((v) => v.CLIENTE)
+    ).size,
     conGps: vs.filter((v) => v.estado !== "SIN_GPS").length,
     sinGps: vs.filter((v) => v.estado === "SIN_GPS").length,
     fueraUbicacion: vs.filter((v) => v.estado === "FUERA_UBICACION").length,
@@ -197,6 +212,10 @@ const datosMapa = async (uid, query = {}) => {
       return {
         ...v,
         rutas: rutas.filter((r) => r.VENDEDOR === v.VENDEDOR && rutasFiltradas.has(r.RUTA.toUpperCase())).map((r) => r.RUTA),
+        // Rutas cuyos clientes del dia cuentan como programados (las que toca esta semana, o la elegida).
+        rutasProgramadas: rutas
+          .filter((r) => r.VENDEDOR === v.VENDEDOR && rutasConActividad.has(r.RUTA.toUpperCase()))
+          .map((r) => r.RUTA),
         resumen: resumir(vs, pend, prog),
         visitas: vs,
         pendientes: pend,
@@ -210,6 +229,10 @@ const datosMapa = async (uid, query = {}) => {
       esHoy: f.esHoy,
       generado: f.ahora,
       umbralMetros: umbral,
+      // Con que se cuentan los programados: "semana" (plan FR_RUTA_SEMANA, semanaDelMes), "ruta" (la
+      // elegida) o "actividad" (interino sin plan: rutas con visitas del dia).
+      criterioProgramados: txt(query.ruta) ? "ruta" : semanas.size ? "semana" : "actividad",
+      semanaDelMes: semanaDelMes(f.fecha),
       aviso: "Un punto por visita (GPS al iniciarla), no rastreo continuo. Datos a la ultima sincronizacion.",
       resumen: resumir(visitasOut, pendientesOut, programadosActivos),
       vendedores: vendedoresOut,
