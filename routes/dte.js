@@ -3,6 +3,7 @@ const {
   postDteProveedor,
   getDteProveedor,
   putDteProveedor,
+  deleteDteProveedor,
   cargarCPSoftland,
   getCargaCPSoftland,
   getDteCliente,
@@ -29,6 +30,12 @@ router.get(
   authMiddleware,
   checkRol(["User", "Admin", "Supervisor"]),
   getProveedor
+);
+router.delete(
+  "/proveedor/:id",
+  authMiddleware,
+  checkRol(["User", "Admin", "Supervisor"]),
+  deleteDteProveedor
 );
 router.get("/observaciones/:dteId", getDteObservaciones);
 router.get("/cp/:id", authMiddleware, checkRol(["User", "Admin", "Supervisor"]), getCargaCPSoftland);
